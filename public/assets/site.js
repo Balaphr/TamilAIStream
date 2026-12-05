@@ -336,6 +336,43 @@ async function fetchSite(isUpdate=false){
    ------------------------------------------------------------------ */
 function applyAccess(data){
   Object.assign(access, data.access||{});
+  // Sync with Auth state so admin/logged-in status reflects on the main site.
+  // Without this, access.loggedIn stays false even when Auth says the user
+  // (especially admin) is authenticated, causing the account chip to show "Sign in".
+  try {
+    if (typeof Auth !== 'undefined') {
+      if (Auth.isAdmin()) {
+        access.admin = true;
+        access.loggedIn = true;
+        access.role = 'admin';
+        // Read admin user info directly from adminSession to avoid Auth.currentUser()
+        // side effects (clearAll on expired sessions)
+        let adminUser = { name: 'Admin', email: '', avatarUrl: '' };
+        try {
+          const s = JSON.parse(localStorage.getItem('adminSession') || 'null');
+          if (s) {
+            adminUser = {
+              name: s.displayName || s.name || 'Admin',
+              email: s.email || s.username || '',
+              avatarUrl: s.photoURL || ''
+            };
+          }
+        } catch (e) { /* ignore */ }
+        access.user = adminUser;
+      } else if (Auth.isAuthenticated()) {
+        const u = Auth.currentUser() || {};
+        if (!u.isGuest) {
+          access.loggedIn = true;
+          access.role = u.role || 'member';
+          access.user = {
+            name: u.name || u.displayName || 'User',
+            email: u.email || '',
+            avatarUrl: u.photoURL || u.avatarUrl || ''
+          };
+        }
+      }
+    }
+  } catch (e) { /* ignore */ }
   if(!access.perms) access.perms={};
   plans = Array.isArray(data.plans)?data.plans:[];
   updateAccountChip();

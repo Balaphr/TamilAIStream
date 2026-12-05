@@ -3193,24 +3193,37 @@ function checkAuth() {
     // Only redirect to login for protected routes.
     const page = window.location.pathname.split('/').pop() || 'index.html';
     const protectedPages = ['admin.html', 'admin-login.html', 'builder.html', 'admin-upload.html'];
-    if (protectedPages.includes(page) && !Auth.isAuthenticated()) {
-        // Allow access if the user has a valid admin session (adminSession)
-        // even without a full main website session.
-        var isAdminSession = false;
-        try {
-            var adminSessionRaw = localStorage.getItem('adminSession');
-            if (adminSessionRaw) {
-                var adminSessionData = JSON.parse(adminSessionRaw);
-                if (adminSessionData && adminSessionData.verified && adminSessionData.token &&
-                    adminSessionData.expiry && adminSessionData.expiry > Date.now()) {
-                    isAdminSession = true;
-                }
+
+    // If a valid admin session exists, re-create the main website session from it
+    // so Auth.isAuthenticated() returns true and the admin profile displays correctly.
+    try {
+        const adminSessionRaw = localStorage.getItem('adminSession');
+        if (adminSessionRaw && !Auth.isAuthenticated()) {
+            const adminSessionData = JSON.parse(adminSessionRaw);
+            if (adminSessionData && adminSessionData.verified && adminSessionData.token &&
+                adminSessionData.expiry && adminSessionData.expiry > Date.now()) {
+                localStorage.setItem('tamilAIStream_loggedIn', 'true');
+                localStorage.setItem('tamilAIStream_user', JSON.stringify({
+                    uid: adminSessionData.uid || 'admin-verified',
+                    email: adminSessionData.email || adminSessionData.username || 'admin@tamilaistream.com',
+                    name: adminSessionData.displayName || adminSessionData.name || 'Admin',
+                    photoURL: adminSessionData.photoURL || '',
+                    role: adminSessionData.role || 'admin',
+                    isAdmin: true,
+                    token: adminSessionData.token || '',
+                    loginTime: adminSessionData.loginTime || Date.now(),
+                    expiry: adminSessionData.expiry || Date.now() + 86400000,
+                    isGuest: false
+                }));
+                try { sessionStorage.setItem('tamilAIStream_sessionToken', adminSessionData.token || ''); } catch (e) {}
+                try { localStorage.setItem('tamilAIStream_sessionToken', adminSessionData.token || ''); } catch (e) {}
             }
-        } catch (e) { /* ignore */ }
-        if (!isAdminSession) {
-            Auth.requireAuth();
-            return false;
         }
+    } catch (e) { /* ignore */ }
+
+    if (protectedPages.includes(page) && !Auth.isAuthenticated()) {
+        Auth.requireAuth();
+        return false;
     }
     if (Auth.isAuthenticated()) {
         const user = Auth.currentUser();
