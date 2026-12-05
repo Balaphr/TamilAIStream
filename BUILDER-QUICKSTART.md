@@ -2,16 +2,25 @@
 
 Open `/builder` (or `/builder.html`) and sign in with the existing administrator credentials.
 
-## Music and Cloudflare R2
+## Music and storage providers
 
 - Use **Music library → Add song** for the detailed song form (artist, movie, singer, director, language, genre, year, era, and duration). Use **Add station or song** for radio streams and general library edits.
-- Upload audio and artwork from either form; files go to the existing Cloudflare R2 bucket and use same-origin `/api/media/...` URLs. New songs must use R2-hosted audio; an uploaded thumbnail is optional.
+- Choose **Cloudflare R2** or **Own Storage** in the item form before uploading audio or a thumbnail. New songs must use media from the selected provider; an uploaded thumbnail is optional. R2 remains the default provider for general website image uploads unless changed in Settings.
+- Open **Settings → Storage** to select the default image-upload provider and connect Own Storage. Enter the API key yourself and select **Save and Test Connection**; the Builder verifies it with `POST /api/verify`, clears the input, and stores only an AES-GCM-encrypted value in private R2. The encryption key is derived from the Worker `ADMIN_HMAC_SECRET`; configure that secret before connecting Own Storage. The key is never returned by status or upload responses.
+- Own Storage uploads are proxied by the authenticated Worker using the documented multipart `file` field and `x-api-key` header. Public media URLs use the API's `/api/media/{object_id}` route and are checked with a ranged GET before an upload is reported successful. There is no automatic fallback to R2.
+- Switching the default provider does not migrate or rewrite existing media URLs. The Builder records provider and Own Storage object IDs for library items so delete, restore, and permanent-delete actions target the same storage provider.
 - Use **Sync existing Cloudflare R2 uploads** to add previously uploaded audio and matching artwork to the draft without re-uploading files.
-- Deleting a library item moves it to **Trash** and removes it from the live manifest immediately. Its R2 files remain until you restore it or permanently delete it from Trash.
-- Restore is available while all linked R2 files still exist. **Delete permanently** and **Delete all permanently** remove only files that are not shared by live items or other Trash entries.
+- Deleting a library item moves it to **Trash** and removes it from the live manifest immediately. R2 files remain in R2; Own Storage files are moved through the API's `/api/files/{object_id}` endpoint into provider Trash.
+- Restore and permanent deletion use the matching provider's documented endpoints. Shared files are retained. **Delete all permanently** in Builder Trash only purges unshared files linked to those Builder items. Own Storage Trash also has its own explicit **Delete all permanently** action, which empties that provider's Trash after confirmation.
 - If an audio object is deleted directly from R2, the scheduled reconciliation moves its song to Trash and removes it from the live site; missing thumbnails are cleared. Reconciliation also runs when the Builder opens. The scheduled check runs every 10 minutes.
 - **Save draft** stores the builder draft in R2. **Publish changes** updates `content-manifest.json` and creates a pre-publish version snapshot; Trash deletions and restores are applied live immediately.
 - Existing songs, stations, and other manifest data are retained when the builder publishes.
+
+## Own Storage API limitations
+
+- The public API specification documents health, key verification, multipart upload, public media, Trash listing, restore, and permanent deletion. It does not document storage-usage totals, a complete active-file listing, upload/Trash response schemas, allowed upload categories, or webhooks for out-of-band deletion.
+- The Builder therefore reports storage usage as unavailable and can manage Own Storage media attached to Builder items plus files returned by its Trash endpoint. When an Own Storage file is moved to provider Trash outside the Builder, known Builder references are reconciled on Builder load or Trash refresh; there is no webhook for immediate updates, and permanent deletion made directly in the service cannot be detected without an active-file listing. R2 reconciliation remains unchanged.
+- Upload and Trash response fields are validated against the response shapes the Worker recognizes. If the service returns a different undocumented shape or rejects the `audio` / `images` categories, the Builder shows an error rather than falling back to R2.
 
 ## Website design
 
@@ -19,4 +28,4 @@ The Design controls are saved to the published manifest's `siteSettings`. The pu
 
 ## Cloudflare requirements
 
-The Worker needs its `MEDIA_BUCKET` R2 binding and the existing admin HMAC secret. The attached builder's Team, API, payments/account-management, and password-management panels depend on the separate attached Node backend; those endpoints are not implemented by this Worker and return an explicit unavailable response. Analytics and the Help inbox use the existing Worker/R2 services.
+The Worker needs its `MEDIA_BUCKET` R2 binding and `ADMIN_HMAC_SECRET` secret (for example, configure it with `wrangler secret put ADMIN_HMAC_SECRET`). The attached builder's Team, payments/account-management, and password-management panels depend on the separate attached Node backend; those endpoints are not implemented by this Worker and return an explicit unavailable response. Analytics and the Help inbox use the existing Worker/R2 services.

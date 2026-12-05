@@ -556,11 +556,12 @@ async function saveAttachedBuilderState(env, state) {
 
 async function readAttachedBuilderTrash(env) {
   const stored = await env.MEDIA_BUCKET.get('builder-trash.json');
-  if (!stored) return { version: 1, items: [], purgedIds: [], purgedKeys: [] };
+  if (!stored) return { version: 1, items: [], purgedIds: [], purgedKeys: [], purgedOwnIds: [] };
   const trash = JSON.parse(await stored.text());
   if (!trash || !Array.isArray(trash.items)) throw new Error('The saved Builder Trash is invalid.');
   if (!Array.isArray(trash.purgedIds)) trash.purgedIds = [];
   if (!Array.isArray(trash.purgedKeys)) trash.purgedKeys = [];
+  if (!Array.isArray(trash.purgedOwnIds)) trash.purgedOwnIds = [];
   return trash;
 }
 
@@ -568,6 +569,541 @@ async function saveAttachedBuilderTrash(env, trash) {
   await env.MEDIA_BUCKET.put('builder-trash.json', JSON.stringify(trash), {
     httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
   });
+}
+
+const OWN_STORAGE_API_BASE = 'https://tamil-storage.tamilai.stream';
+const OWN_STORAGE_CONFIG_KEY = 'builder-own-storage.json';
+
+async function readOwnStorageConfig(env) {
+  if (!env.MEDIA_BUCKET) throw new Error('R2 is not configured for secure Builder settings.');
+  const stored = await env.MEDIA_BUCKET.get(OWN_STORAGE_CONFIG_KEY);
+  if (!stored) return { version: 1, defaultProvider: 'r2', credential: null };
+  const config = JSON.parse(await stored.text());
+  if (!config || config.version !== 1) throw new Error('Own Storage configuration is invalid.');
+  if (!['r2', 'own'].includes(config.defaultProvider)) config.defaultProvider = 'r2';
+  return config;
+}
+
+async function saveOwnStorageConfig(env, config) {
+  if (!env.MEDIA_BUCKET) throw new Error('R2 is not configured for secure Builder settings.');
+  await env.MEDIA_BUCKET.put(OWN_STORAGE_CONFIG_KEY, JSON.stringify(config), {
+    httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache, no-store' },
+  });
+}
+
+function ownStorageEncryptionKey(env) {
+  const secret = typeof env?.ADMIN_HMAC_SECRET === 'string' ? env.ADMIN_HMAC_SECRET : '';
+  if (!secret) throw new Error('Configure the Worker ADMIN_HMAC_SECRET before saving an Own Storage key.');
+  return secret;
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (const byte of new Uint8Array(bytes)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  return Uint8Array.from(atob(value), character => character.charCodeAt(0));
+}
+
+async function deriveOwnStorageEncryptionKey(env) {
+  const encoder = new TextEncoder();
+  const material = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(ownStorageEncryptionKey(env)),
+    'HKDF',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: encoder.encode('TamilAIStream Own Storage credential v1'),
+      info: encoder.encode('builder-own-storage-api-key'),
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+async function encryptOwnStorageCredential(env, apiKey) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveOwnStorageEncryptionKey(env);
+  const encrypted = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(apiKey),
+  );
+  return {
+    iv: bytesToBase64(iv),
+    ciphertext: bytesToBase64(encrypted),
+    last4: apiKey.slice(-4),
+    verifiedAt: new Date().toISOString(),
+  };
+}
+
+async function decryptOwnStorageCredential(env, credential) {
+  if (!credential?.iv || !credential?.ciphertext) throw new Error('Own Storage is not connected.');
+  const key = await deriveOwnStorageEncryptionKey(env);
+  try {
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64ToBytes(credential.iv) },
+      key,
+      base64ToBytes(credential.ciphertext),
+    );
+    return new TextDecoder().decode(decrypted);
+  } catch {
+    throw new Error('Could not decrypt the saved Own Storage key. Check the Worker ADMIN_HMAC_SECRET.');
+  }
+}
+
+async function ownStorageRequest(apiKey, path, init = {}) {
+  const headers = new Headers(init.headers || {});
+  headers.set('x-api-key', apiKey);
+  return fetch(`${OWN_STORAGE_API_BASE}${path}`, { ...init, headers, redirect: 'manual' });
+}
+
+function ownStorageHttpError(response, action) {
+  if (response.status === 401 || response.status === 403) {
+    const error = new Error('Own Storage rejected the API key. Save and test a valid key in Builder settings.');
+    error.status = response.status;
+    return error;
+  }
+  const error = response.status === 404
+    ? new Error(`Own Storage could not find the file to ${action}.`)
+    : new Error(`Own Storage ${action} failed (HTTP ${response.status}).`);
+  error.status = response.status;
+  return error;
+}
+
+async function handleOwnStorageStatus(env) {
+  try {
+    const config = await readOwnStorageConfig(env);
+    if (config.credential) await decryptOwnStorageCredential(env, config.credential);
+    return json({
+      status: config.credential ? 'connected' : 'disconnected',
+      configured: Boolean(config.credential),
+      last4: config.credential?.last4 || '',
+      verifiedAt: config.credential?.verifiedAt || null,
+      defaultProvider: config.defaultProvider,
+      usage: null,
+    });
+  } catch (error) {
+    return json({ status: 'error', configured: false, error: error.message }, 500);
+  }
+}
+
+async function handleOwnStorageConnect(request, env) {
+  try {
+    const body = await request.json();
+    const config = await readOwnStorageConfig(env);
+    let apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!apiKey) apiKey = await decryptOwnStorageCredential(env, config.credential);
+    if (apiKey.length > 400 || /[\u0000-\u001f\u007f]/.test(apiKey)) {
+      return json({ status: 'error', error: 'The API key format is invalid.' }, 400);
+    }
+    await deriveOwnStorageEncryptionKey(env);
+
+    let response;
+    try {
+      response = await ownStorageRequest(apiKey, '/api/verify', { method: 'POST' });
+    } catch {
+      return json({ status: 'error', error: 'Could not reach Own Storage to verify the API key.' }, 502);
+    }
+    if (!response.ok) {
+      const failure = ownStorageHttpError(response, 'key verification');
+      return json({ status: 'error', error: failure.message }, response.status === 401 || response.status === 403 ? 401 : 502);
+    }
+
+    config.credential = await encryptOwnStorageCredential(env, apiKey);
+    await saveOwnStorageConfig(env, config);
+    return json({
+      status: 'connected',
+      configured: true,
+      last4: config.credential.last4,
+      verifiedAt: config.credential.verifiedAt,
+      defaultProvider: config.defaultProvider,
+    });
+  } catch (error) {
+    return json({ status: 'error', error: error.message }, 400);
+  }
+}
+
+async function handleOwnStorageProvider(request, env) {
+  try {
+    const body = await request.json();
+    if (!['r2', 'own'].includes(body.provider)) return json({ error: 'Choose Cloudflare R2 or Own Storage.' }, 400);
+    const config = await readOwnStorageConfig(env);
+    config.defaultProvider = body.provider;
+    await saveOwnStorageConfig(env, config);
+    return json({ defaultProvider: config.defaultProvider });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleOwnStorageDisconnect(env) {
+  try {
+    const config = await readOwnStorageConfig(env);
+    config.credential = null;
+    await saveOwnStorageConfig(env, config);
+    return json({ status: 'disconnected', configured: false, defaultProvider: config.defaultProvider });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+function ownStorageObjectIdFromUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const url = new URL(value);
+    if (url.origin !== OWN_STORAGE_API_BASE) return '';
+    const prefix = '/api/media/';
+    if (!url.pathname.startsWith(prefix)) return '';
+    return decodeURIComponent(url.pathname.slice(prefix.length).replace(/\/+$/, ''));
+  } catch {
+    return '';
+  }
+}
+
+function findOwnStorageValue(value, names, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 3) return '';
+  for (const name of names) {
+    const candidate = value[name];
+    if (typeof candidate === 'string' || typeof candidate === 'number') {
+      if (String(candidate).trim()) return String(candidate).trim();
+    }
+  }
+  for (const candidate of Object.values(value)) {
+    const found = findOwnStorageValue(candidate, names, depth + 1);
+    if (found) return found;
+  }
+  return '';
+}
+
+function normalizeOwnStorageUpload(data) {
+  const objectId = findOwnStorageValue(data, ['object_id', 'objectId', 'file_id', 'fileId', 'id']);
+  const suppliedUrl = findOwnStorageValue(data, ['url', 'media_url', 'mediaUrl', 'public_url', 'publicUrl', 'stream_url', 'streamUrl']);
+  let url = '';
+  let urlObjectId = '';
+  if (suppliedUrl) {
+    try {
+      const parsed = new URL(suppliedUrl, OWN_STORAGE_API_BASE);
+      if (parsed.protocol === 'https:' && parsed.origin === OWN_STORAGE_API_BASE &&
+          !parsed.username && !parsed.password && !parsed.hash) {
+        urlObjectId = ownStorageObjectIdFromUrl(parsed.href);
+        if (urlObjectId) url = parsed.href;
+      }
+    } catch {
+      if (!objectId) throw new Error('Own Storage returned an invalid public media URL.');
+    }
+  }
+  if (objectId && urlObjectId && objectId !== urlObjectId) {
+    throw new Error('Own Storage returned inconsistent media URL and object ID values.');
+  }
+  const resolvedId = String(objectId || urlObjectId);
+  if (!resolvedId) {
+    throw new Error('Own Storage upload response did not include a supported object ID. The upload result was not linked.');
+  }
+  if (resolvedId.length > 1024 || /[\u0000-\u001f\u007f]/.test(resolvedId)) {
+    throw new Error('Own Storage returned an invalid object ID.');
+  }
+  if (!url) url = `${OWN_STORAGE_API_BASE}/api/media/${encodeURIComponent(resolvedId)}`;
+  return { objectId: resolvedId, url };
+}
+
+async function handleOwnStorageUpload(request, env) {
+  try {
+    const contentType = request.headers.get('content-type') || '';
+    if (!contentType.includes('multipart/form-data')) return json({ error: 'Expected multipart/form-data.' }, 400);
+    const formData = await request.formData();
+    const file = formData.get('file');
+    const category = String(formData.get('category') || '');
+    if (!file || typeof file.stream !== 'function' || file.size === 0) return json({ error: 'Choose a non-empty file to upload.' }, 400);
+    if (!['audio', 'images'].includes(category)) return json({ error: 'Choose an audio or image upload category.' }, 400);
+    const limit = category === 'audio' ? 50 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (file.size > limit) return json({ error: category === 'audio' ? 'Audio files must be 50 MB or smaller.' : 'Images must be 8 MB or smaller.' }, 400);
+    const config = await readOwnStorageConfig(env);
+    const apiKey = await decryptOwnStorageCredential(env, config.credential);
+    const upload = new FormData();
+    upload.append('file', file, file.name || 'upload');
+    let response;
+    try {
+      response = await ownStorageRequest(apiKey, `/api/upload/${encodeURIComponent(category)}`, {
+        method: 'POST',
+        body: upload,
+      });
+    } catch {
+      return json({ error: 'Could not reach Own Storage to upload the file.' }, 502);
+    }
+    if (!response.ok) {
+      const failure = ownStorageHttpError(response, 'upload');
+      return json({ error: failure.message }, 502);
+    }
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      return json({ error: 'Own Storage returned an unreadable upload response; no file URL was saved.' }, 502);
+    }
+    const media = normalizeOwnStorageUpload(data);
+    let playbackResponse;
+    try {
+      playbackResponse = await fetch(media.url, { headers: { Range: 'bytes=0-0' } });
+    } catch {
+      playbackResponse = null;
+    }
+    if (playbackResponse?.body) await playbackResponse.body.cancel().catch(() => {});
+    if (!playbackResponse?.ok) {
+      let movedToTrash = false;
+      try {
+        await callOwnStorageAction(env, `/api/files/${encodeURIComponent(media.objectId)}`, 'DELETE');
+        movedToTrash = true;
+      } catch {
+        // The failure response below makes the incomplete upload explicit.
+      }
+      return json({
+        error: movedToTrash
+          ? 'The file uploaded but its public playback URL failed verification; the file was moved to Own Storage Trash.'
+          : 'The file uploaded but its public playback URL failed verification. Check Own Storage before retrying.',
+      }, 502);
+    }
+    return json({
+      success: true,
+      storageProvider: 'own',
+      url: media.url,
+      objectId: media.objectId,
+      category,
+      contentType: file.type || 'application/octet-stream',
+      size: file.size,
+    });
+  } catch (error) {
+    return json({ error: error.message }, 502);
+  }
+}
+
+async function callOwnStorageAction(env, path, method) {
+  const config = await readOwnStorageConfig(env);
+  const apiKey = await decryptOwnStorageCredential(env, config.credential);
+  let response;
+  try {
+    response = await ownStorageRequest(apiKey, path, { method });
+  } catch {
+    throw new Error('Could not reach Own Storage. The Builder item was not changed.');
+  }
+  if (!response.ok) throw ownStorageHttpError(response, method === 'POST' ? 'restore' : 'delete');
+  return response;
+}
+
+function normalizeOwnStorageTrashItems(data) {
+  const entries = Array.isArray(data) ? data
+    : Array.isArray(data?.items) ? data.items
+      : Array.isArray(data?.files) ? data.files
+        : Array.isArray(data?.trash) ? data.trash
+          : null;
+  if (!entries) throw new Error('Own Storage returned an unsupported Trash response.');
+  const items = entries.map(item => ({
+    objectId: findOwnStorageValue(item, ['object_id', 'objectId', 'file_id', 'fileId', 'id']),
+    name: findOwnStorageValue(item, ['name', 'filename', 'file_name', 'original_filename']) || 'Own Storage file',
+    category: findOwnStorageValue(item, ['category', 'type']),
+    size: Number(item?.size ?? item?.file_size) || 0,
+    deletedAt: findOwnStorageValue(item, ['deleted_at', 'deletedAt', 'trashed_at', 'trashedAt']),
+  }));
+  if (items.some(item => !item.objectId)) throw new Error('Own Storage returned a Trash entry without a supported object ID.');
+  return items;
+}
+
+async function isOwnStorageMediaAvailable(objectId) {
+  let response;
+  try {
+    response = await fetch(`${OWN_STORAGE_API_BASE}/api/media/${encodeURIComponent(objectId)}`, {
+      headers: { Range: 'bytes=0-0' },
+    });
+  } catch {
+    return false;
+  }
+  if (response.body) await response.body.cancel().catch(() => {});
+  return response.ok;
+}
+
+async function fetchOwnStorageTrashItems(env) {
+  const config = await readOwnStorageConfig(env);
+  const apiKey = await decryptOwnStorageCredential(env, config.credential);
+  let upstream;
+  try {
+    upstream = await ownStorageRequest(apiKey, '/api/trash', { method: 'GET' });
+  } catch {
+    throw new Error('Could not reach Own Storage to read Trash.');
+  }
+  if (!upstream.ok) throw ownStorageHttpError(upstream, 'read Trash');
+  let data;
+  try {
+    data = await upstream.json();
+  } catch {
+    throw new Error('Own Storage returned an unreadable Trash response.');
+  }
+  return { apiKey, items: normalizeOwnStorageTrashItems(data) };
+}
+
+async function reconcileOwnStorageTrashItems(env, ownItems) {
+  const trashedObjectIds = new Set(ownItems.map(item => String(item.objectId || '')).filter(Boolean));
+  if (!trashedObjectIds.size) return { movedItems: 0, changed: false };
+  const [state, trash, manifest] = await Promise.all([
+    readAttachedBuilderState(env),
+    readAttachedBuilderTrash(env),
+    loadRawContentManifest(env),
+  ]);
+  const draftBefore = JSON.stringify(state.draft);
+  const publishedRevisionBefore = state.publishedRevision;
+  const trashBefore = JSON.stringify(trash);
+  const manifestBefore = JSON.stringify(manifest.data || {});
+  const wasPublishedClean = Number(state.draft.revision) === Number(state.publishedRevision);
+  const manifestItems = [
+    ...(Array.isArray(manifest.data?.songs) ? manifest.data.songs : []),
+    ...(Array.isArray(manifest.data?.stations) ? manifest.data.stations : []),
+  ];
+  const publishedAffected = manifestItems.some(item =>
+    itemOwnStorageReferences(item).some(file => trashedObjectIds.has(file.objectId)),
+  );
+  const movedIds = new Set();
+  let movedItems = 0;
+  if (publishedAffected) await createAttachedBuilderSnapshot(env, manifest, 'Before Own Storage Trash reconciliation');
+
+  const activeItems = [];
+  for (const item of state.draft.items) {
+    const audio = itemOwnStorageReferences(item).find(file => file.role === 'audio');
+    if (!audio || !trashedObjectIds.has(audio.objectId)) {
+      activeItems.push(item);
+      continue;
+    }
+    const itemId = String(item.id || '');
+    if (itemId) movedIds.add(itemId);
+    const alreadyTrashed = trash.items.some(entry => String(entry.item?.id || '') === itemId);
+    if (!alreadyTrashed) {
+      const wasPublished = manifestItems.some(candidate => itemMatchesManifestItem(candidate, item));
+      const files = await Promise.all(itemStorageReferences(item).map(async file => file.provider === 'own' ? ({
+        provider: 'own',
+        objectId: file.objectId,
+        role: file.role,
+        missing: false,
+        permanentlyDeleted: false,
+        inProviderTrash: trashedObjectIds.has(file.objectId),
+      }) : ({
+        provider: 'r2',
+        key: file.key,
+        role: file.role,
+        missing: !(await env.MEDIA_BUCKET.head(file.key)),
+        inProviderTrash: false,
+      })));
+      trash.items.unshift({
+        id: `trash-${crypto.randomUUID()}`,
+        item: { ...item },
+        deletedAt: new Date().toISOString(),
+        source: 'own-storage-external-delete',
+        wasPublished,
+        files,
+        references: itemReferenceIds(state, manifest, itemId),
+      });
+      movedItems++;
+    }
+  }
+  state.draft.items = activeItems;
+  if (movedIds.size) state.draft = removeDeletedItemReferences(state.draft, movedIds);
+  state.draft = clearOwnStorageReferences(state.draft, trashedObjectIds);
+
+  for (const field of ['songs', 'stations']) {
+    if (!Array.isArray(manifest.data?.[field])) continue;
+    manifest.data[field] = manifest.data[field].filter(item => {
+      const audio = itemOwnStorageReferences(item).find(file => file.role === 'audio');
+      return !audio || !trashedObjectIds.has(audio.objectId);
+    });
+  }
+  manifest.data = clearOwnStorageReferences(manifest.data || {}, trashedObjectIds);
+
+  const draftChanged = draftBefore !== JSON.stringify(state.draft);
+  const trashChanged = trashBefore !== JSON.stringify(trash);
+  const manifestChanged = manifestBefore !== JSON.stringify(manifest.data);
+  if (!draftChanged && !trashChanged && !manifestChanged) return { movedItems: 0, changed: false };
+  if (draftChanged) state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+  if (manifestChanged) {
+    manifest.updatedAt = new Date().toISOString();
+    manifest.builderRevision = state.draft.revision;
+    if (wasPublishedClean) state.publishedRevision = state.draft.revision;
+    await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+    });
+  }
+  if (trashChanged) await saveAttachedBuilderTrash(env, trash);
+  if (draftChanged || state.publishedRevision !== publishedRevisionBefore) await saveAttachedBuilderState(env, state);
+  return { movedItems, changed: true };
+}
+
+async function handleOwnStorageReconcile(env) {
+  try {
+    const config = await readOwnStorageConfig(env);
+    if (!config.credential) return json({ skipped: true, reason: 'Own Storage is not connected.' });
+    const { items } = await fetchOwnStorageTrashItems(env);
+    return json({ success: true, ...await reconcileOwnStorageTrashItems(env, items) });
+  } catch (error) {
+    return json({ error: error.message }, 502);
+  }
+}
+
+async function handleOwnStorageTrash(request, env) {
+  try {
+    const { apiKey, items } = await fetchOwnStorageTrashItems(env);
+    const sync = await reconcileOwnStorageTrashItems(env, items);
+    if (request.method === 'DELETE') {
+      const upstream = await ownStorageRequest(apiKey, '/api/trash', { method: 'DELETE' });
+      if (!upstream.ok) throw ownStorageHttpError(upstream, 'empty Trash');
+      const trash = await readAttachedBuilderTrash(env);
+      const trashedObjectIds = new Set(items.map(item => item.objectId));
+      for (const entry of trash.items) {
+        for (const file of entry.files || []) {
+          if (file.provider !== 'own') continue;
+          if (trashedObjectIds.has(String(file.objectId || ''))) {
+            file.inProviderTrash = true;
+            file.permanentlyDeleted = true;
+          } else if (file.inProviderTrash !== false) {
+            file.inProviderTrash = false;
+          }
+        }
+      }
+      await saveAttachedBuilderTrash(env, trash);
+      return json({ success: true, ...sync });
+    }
+    const linkedIds = new Set((await readAttachedBuilderTrash(env)).items.flatMap(entry => [
+      ...(entry.files || []).filter(file => file.provider === 'own' && file.inProviderTrash !== false).map(file => String(file.objectId || '')),
+      ...itemOwnStorageReferences(entry.item || {}).map(file => file.objectId),
+    ]));
+    return json({ items: items.filter(item => item.objectId && !linkedIds.has(item.objectId)), ...sync });
+  } catch (error) {
+    return json({ error: error.message }, 502);
+  }
+}
+
+async function handleOwnStorageTrashItem(request, env, objectId, action) {
+  try {
+    if (!objectId) return json({ error: 'An Own Storage object ID is required.' }, 400);
+    const trash = await readAttachedBuilderTrash(env);
+    const linked = trash.items.some(entry =>
+      (entry.files || []).some(file => file.provider === 'own' && file.inProviderTrash !== false && String(file.objectId || '') === objectId) ||
+      itemOwnStorageReferences(entry.item || {}).some(file => file.objectId === objectId),
+    );
+    if (linked) return json({ error: 'Use the matching Builder Trash item to manage this file.' }, 409);
+    const method = action === 'restore' ? 'POST' : 'DELETE';
+    const path = action === 'restore'
+      ? `/api/trash/${encodeURIComponent(objectId)}/restore`
+      : `/api/trash/${encodeURIComponent(objectId)}/permanent`;
+    await callOwnStorageAction(env, path, method);
+    return json({ success: true });
+  } catch (error) {
+    return json({ error: error.message }, 502);
+  }
 }
 
 async function createAttachedBuilderSnapshot(env, manifest, label) {
@@ -584,7 +1120,9 @@ async function createAttachedBuilderSnapshot(env, manifest, label) {
 function mediaKeyFromUrl(value) {
   if (typeof value !== 'string' || !value) return null;
   try {
-    const pathname = new URL(value, 'https://builder.invalid').pathname;
+    const url = new URL(value, 'https://builder.invalid');
+    if (url.origin === OWN_STORAGE_API_BASE) return null;
+    const pathname = url.pathname;
     const prefix = '/api/media/';
     if (!pathname.startsWith(prefix)) return null;
     return pathname.slice(prefix.length).split('/').map(decodeURIComponent).join('/');
@@ -595,12 +1133,76 @@ function mediaKeyFromUrl(value) {
 
 function itemMediaReferences(item) {
   const values = [
-    { role: 'audio', url: item.streamUrl || item.audioUrl || item.url || '' },
-    { role: 'thumbnail', url: item.coverUrl || item.thumbnail || item.albumCover || item.imageUrl || '' },
+    { role: 'audio', url: item.streamUrl || item.audioUrl || item.url || '', provider: item.audioStorageProvider },
+    { role: 'thumbnail', url: item.coverUrl || item.thumbnail || item.albumCover || item.imageUrl || '', provider: item.coverStorageProvider },
   ];
   const seen = new Set();
-  return values.map(value => ({ ...value, key: mediaKeyFromUrl(value.url) }))
+  return values.map(value => ({ ...value, key: value.provider === 'own' ? null : mediaKeyFromUrl(value.url) }))
     .filter(value => value.key && !seen.has(value.key) && seen.add(value.key));
+}
+
+function itemOwnStorageReferences(item) {
+  const values = [
+    { role: 'audio', url: item.streamUrl || item.audioUrl || item.url || '', objectId: item.audioObjectId, provider: item.audioStorageProvider },
+    { role: 'thumbnail', url: item.coverUrl || item.thumbnail || item.albumCover || item.imageUrl || '', objectId: item.coverObjectId, provider: item.coverStorageProvider },
+  ];
+  const seen = new Set();
+  return values.map(value => ({
+    ...value,
+    objectId: String(value.objectId || (value.provider === 'own' ? ownStorageObjectIdFromUrl(value.url) : '') || ownStorageObjectIdFromUrl(value.url)),
+    provider: value.provider === 'own' || ownStorageObjectIdFromUrl(value.url) ? 'own' : value.provider,
+  })).filter(value => value.provider === 'own' && value.objectId && !seen.has(value.objectId) && seen.add(value.objectId));
+}
+
+function itemStorageReferences(item) {
+  const r2 = itemMediaReferences(item).map(file => ({ ...file, provider: 'r2' }));
+  const own = itemOwnStorageReferences(item).map(file => ({ ...file, provider: 'own' }));
+  const seen = new Set();
+  return [...r2, ...own].filter(file => {
+    const key = file.provider === 'own' ? `own:${file.objectId}` : `r2:${file.key}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function collectOwnStorageObjectIds(value, ids) {
+  if (typeof value === 'string') {
+    const objectId = ownStorageObjectIdFromUrl(value);
+    if (objectId) ids.add(objectId);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach(item => collectOwnStorageObjectIds(item, ids));
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  for (const file of itemOwnStorageReferences(value)) ids.add(file.objectId);
+  Object.values(value).forEach(item => collectOwnStorageObjectIds(item, ids));
+}
+
+function clearOwnStorageReferences(value, objectIds) {
+  if (typeof value === 'string') {
+    const objectId = ownStorageObjectIdFromUrl(value);
+    return objectId && objectIds.has(objectId) ? '' : value;
+  }
+  if (Array.isArray(value)) return value.map(item => clearOwnStorageReferences(item, objectIds));
+  if (!value || typeof value !== 'object') return value;
+  const result = Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key,
+    clearOwnStorageReferences(item, objectIds),
+  ]));
+  const audioId = String(value.audioObjectId || ownStorageObjectIdFromUrl(value.streamUrl || value.audioUrl || value.url || ''));
+  if (audioId && objectIds.has(audioId)) {
+    result.audioObjectId = '';
+    result.audioStorageProvider = 'external';
+  }
+  const coverId = String(value.coverObjectId || ownStorageObjectIdFromUrl(value.coverUrl || value.thumbnail || value.albumCover || value.imageUrl || ''));
+  if (coverId && objectIds.has(coverId)) {
+    result.coverObjectId = '';
+    result.coverStorageProvider = 'external';
+  }
+  return result;
 }
 
 function removeDeletedItemReferences(value, ids) {
@@ -659,9 +1261,13 @@ function convertBuilderItem(item, mediaType) {
     format: item.format === 'hls' ? 'hls' : 'direct',
     streamUrl: String(item.streamUrl || ''),
     audioUrl: String(item.streamUrl || ''),
+    audioStorageProvider: String(item.audioStorageProvider || (ownStorageObjectIdFromUrl(item.streamUrl) ? 'own' : '')),
+    audioObjectId: String(item.audioObjectId || ownStorageObjectIdFromUrl(item.streamUrl) || ''),
     coverUrl: String(item.coverUrl || ''),
     thumbnail: String(item.coverUrl || ''),
     albumCover: String(item.coverUrl || ''),
+    coverStorageProvider: String(item.coverStorageProvider || (ownStorageObjectIdFromUrl(item.coverUrl) ? 'own' : '')),
+    coverObjectId: String(item.coverObjectId || ownStorageObjectIdFromUrl(item.coverUrl) || ''),
     featured: item.featured === true,
     featuredRank: Number(item.featuredRank) || 0,
     sectionId: String(item.sectionId || ''),
@@ -1051,16 +1657,53 @@ async function handleAttachedBuilderTrashDelete(request, env) {
       ...(Array.isArray(manifest.data?.stations) ? manifest.data.stations : []),
     ];
     const wasPublished = publishedItems.some(candidate => itemMatchesManifestItem(candidate, item));
+    const storageReferences = itemStorageReferences(item);
+    const activeOwnIds = new Set();
+    const remainingDraft = { ...state.draft, items: state.draft.items.filter(candidate => String(candidate.id) !== itemId) };
+    collectOwnStorageObjectIds(remainingDraft, activeOwnIds);
+    const remainingManifest = { ...(manifest.data || {}) };
+    for (const field of ['songs', 'stations']) {
+      if (Array.isArray(remainingManifest[field])) {
+        remainingManifest[field] = remainingManifest[field].filter(candidate => !itemMatchesManifestItem(candidate, item));
+      }
+    }
+    collectOwnStorageObjectIds(remainingManifest, activeOwnIds);
+    const movedOwnFiles = [];
+    for (const file of storageReferences.filter(reference => reference.provider === 'own')) {
+      if (activeOwnIds.has(file.objectId)) continue;
+      try {
+        await callOwnStorageAction(env, `/api/files/${encodeURIComponent(file.objectId)}`, 'DELETE');
+        movedOwnFiles.push(file.objectId);
+      } catch (error) {
+        for (const objectId of movedOwnFiles.reverse()) {
+          try {
+            await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/restore`, 'POST');
+          } catch {
+            throw new Error(`${error.message} Some Own Storage files may still be in Trash; restore them from the Builder Trash section.`);
+          }
+        }
+        throw error;
+      }
+    }
     const entry = {
       id: `trash-${crypto.randomUUID()}`,
       item: { ...item },
       deletedAt: new Date().toISOString(),
       source: 'builder',
       wasPublished,
-      files: await Promise.all(itemMediaReferences(item).map(async file => ({
+      files: await Promise.all(storageReferences.map(async file => file.provider === 'own' ? ({
+        provider: 'own',
+        objectId: file.objectId,
+        role: file.role,
+        missing: false,
+        permanentlyDeleted: false,
+        inProviderTrash: !activeOwnIds.has(file.objectId),
+      }) : ({
+        provider: 'r2',
         key: file.key,
         role: file.role,
         missing: !(await env.MEDIA_BUCKET.head(file.key)),
+        inProviderTrash: false,
       }))),
       references: itemReferenceIds(state, manifest, itemId),
     };
@@ -1102,12 +1745,46 @@ async function handleAttachedBuilderTrashRestore(request, env) {
     ]);
     const entry = trash.items.find(candidate => String(candidate.id) === trashId);
     if (!entry) return json({ error: 'Trash item not found.' }, 404);
+    const r2Files = itemMediaReferences(entry.item || {});
     const missingFiles = [];
-    for (const file of itemMediaReferences(entry.item || {})) {
+    for (const file of r2Files) {
       if (!(await env.MEDIA_BUCKET.head(file.key))) missingFiles.push(file.key);
     }
-    if (missingFiles.length) {
-      return json({ error: 'Cannot restore because one or more Cloudflare R2 files are missing.', missingFiles }, 409);
+    if (missingFiles.length) return json({ error: 'Cannot restore because one or more Cloudflare R2 files are missing.', missingFiles }, 409);
+    const ownFiles = new Map([
+      ...itemOwnStorageReferences(entry.item || {}).map(file => [file.objectId, { ...file, inProviderTrash: true }]),
+      ...(entry.files || []).filter(file => file.provider === 'own' && file.objectId).map(file => [String(file.objectId), file]),
+    ]);
+    const permanentlyDeleted = [...ownFiles.values()].filter(file => file.permanentlyDeleted);
+    if (permanentlyDeleted.length) {
+      return json({ error: 'Cannot restore because one or more Own Storage files were permanently deleted.' }, 409);
+    }
+    let providerTrashIds = new Set();
+    if (ownFiles.size) {
+      const { items } = await fetchOwnStorageTrashItems(env);
+      providerTrashIds = new Set(items.map(file => file.objectId));
+      for (const [objectId] of ownFiles) {
+        if (!providerTrashIds.has(objectId) && !(await isOwnStorageMediaAvailable(objectId))) {
+          return json({ error: 'Cannot restore because an Own Storage file is missing from both active storage and provider Trash.', objectId }, 409);
+        }
+      }
+    }
+    const restoredOwnFiles = [];
+    for (const [objectId] of ownFiles) {
+      if (!providerTrashIds.has(objectId)) continue;
+      try {
+        await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/restore`, 'POST');
+        restoredOwnFiles.push(objectId);
+      } catch (error) {
+        for (const restoredId of restoredOwnFiles.reverse()) {
+          try {
+            await callOwnStorageAction(env, `/api/files/${encodeURIComponent(restoredId)}`, 'DELETE');
+          } catch {
+            throw new Error(`${error.message} Some Own Storage files may already have been restored; check the Own Storage Trash.`);
+          }
+        }
+        throw error;
+      }
     }
     const itemId = String(entry.item?.id || '');
     if (!itemId) return json({ error: 'The saved Trash item has no library ID.' }, 500);
@@ -1189,8 +1866,10 @@ async function handleAttachedBuilderTrashPurge(request, env) {
 
     const trashIds = getBlockedBuilderIds(trash);
     const activeKeys = new Set();
+    const activeOwnIds = new Set();
     const activeDraft = { ...state.draft, items: state.draft.items.filter(item => !trashIds.has(String(item.id))) };
     collectMediaKeys(activeDraft, activeKeys);
+    collectOwnStorageObjectIds(activeDraft, activeOwnIds);
     const activeManifestData = { ...(manifest.data || {}) };
     for (const field of ['songs', 'stations']) {
       if (Array.isArray(activeManifestData[field])) {
@@ -1198,9 +1877,13 @@ async function handleAttachedBuilderTrashPurge(request, env) {
       }
     }
     collectMediaKeys(activeManifestData, activeKeys);
+    collectOwnStorageObjectIds(activeManifestData, activeOwnIds);
 
     const retainedTrashKeys = new Set();
     const targetKeys = new Set();
+    const retainedOwnIds = new Set();
+    const targetOwnIds = new Set();
+    const targetOwnNeedsMove = new Map();
     for (const entry of trash.items) {
       const keys = new Set([
         ...(entry.files || []).map(file => String(file.key || '')).filter(Boolean),
@@ -1210,21 +1893,54 @@ async function handleAttachedBuilderTrashPurge(request, env) {
         if (targets.includes(entry)) targetKeys.add(key);
         else retainedTrashKeys.add(key);
       }
+      const ownFiles = new Map([
+        ...itemOwnStorageReferences(entry.item || {}).map(file => [file.objectId, { ...file, inProviderTrash: true }]),
+        ...(entry.files || []).filter(file => file.provider === 'own' && file.objectId).map(file => [String(file.objectId), file]),
+      ]);
+      for (const [objectId, file] of ownFiles) {
+        if (targets.includes(entry)) {
+          targetOwnIds.add(objectId);
+          if (file.inProviderTrash === false && !targetOwnNeedsMove.has(objectId)) targetOwnNeedsMove.set(objectId, true);
+          else if (file.inProviderTrash !== false) targetOwnNeedsMove.set(objectId, false);
+        } else {
+          retainedOwnIds.add(objectId);
+        }
+      }
     }
     const sharedKeys = [...targetKeys].filter(key => activeKeys.has(key) || retainedTrashKeys.has(key));
     const sharedKeySet = new Set(sharedKeys);
     const deleteCandidates = [...targetKeys].filter(key => !sharedKeySet.has(key));
+    const sharedOwnIds = [...targetOwnIds].filter(id => activeOwnIds.has(id) || retainedOwnIds.has(id));
+    const sharedOwnIdSet = new Set(sharedOwnIds);
+    const deleteOwnCandidates = [...targetOwnIds].filter(id => !sharedOwnIdSet.has(id));
     const existingR2Keys = await listAttachedR2Keys(env);
     const presentKeys = deleteCandidates.filter(key => existingR2Keys.has(key));
     await Promise.all(presentKeys.map(key => env.MEDIA_BUCKET.delete(key)));
+    let deletedOwnFiles = 0;
+    for (const objectId of deleteOwnCandidates) {
+      try {
+        if (targetOwnNeedsMove.get(objectId) === true) {
+          try {
+            await callOwnStorageAction(env, `/api/files/${encodeURIComponent(objectId)}`, 'DELETE');
+          } catch (error) {
+            if (error.status !== 404) throw error;
+          }
+        }
+        await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/permanent`, 'DELETE');
+        deletedOwnFiles++;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
+    }
     trash.purgedIds = [...new Set([...trash.purgedIds.map(String), ...targets.map(entry => String(entry.item?.id || '')).filter(Boolean)])];
     trash.purgedKeys = [...new Set([...trash.purgedKeys.map(String), ...targetKeys])];
+    trash.purgedOwnIds = [...new Set([...(trash.purgedOwnIds || []).map(String), ...targetOwnIds])];
     trash.items = trash.items.filter(entry => !targets.includes(entry));
     await saveAttachedBuilderTrash(env, trash);
     return json({
       deletedItems: targets.length,
-      deletedFiles: presentKeys.length,
-      retainedSharedFiles: sharedKeys.length,
+      deletedFiles: presentKeys.length + deletedOwnFiles,
+      retainedSharedFiles: sharedKeys.length + sharedOwnIds.length,
     });
   } catch (error) {
     return json({ error: error.message }, 500);
@@ -1562,6 +2278,53 @@ export default {
         } catch (error) {
           return json({ error: error.message }, 500);
         }
+      }
+      if (url.pathname.startsWith('/api/admin/own-storage/')) {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        if (url.pathname === '/api/admin/own-storage/status' && request.method === 'GET') {
+          return handleOwnStorageStatus(env);
+        }
+        if (url.pathname === '/api/admin/own-storage/connect' && request.method === 'POST') {
+          return handleOwnStorageConnect(request, env);
+        }
+        if (url.pathname === '/api/admin/own-storage/provider' && request.method === 'POST') {
+          return handleOwnStorageProvider(request, env);
+        }
+        if (url.pathname === '/api/admin/own-storage/disconnect' && request.method === 'POST') {
+          return handleOwnStorageDisconnect(env);
+        }
+        if (url.pathname === '/api/admin/own-storage/upload' && request.method === 'POST') {
+          return handleOwnStorageUpload(request, env);
+        }
+        if (url.pathname === '/api/admin/own-storage/reconcile' && request.method === 'POST') {
+          return handleOwnStorageReconcile(env);
+        }
+        if (url.pathname === '/api/admin/own-storage/trash' &&
+            (request.method === 'GET' || request.method === 'DELETE')) {
+          return handleOwnStorageTrash(request, env);
+        }
+        const ownTrashItemMatch = /^\/api\/admin\/own-storage\/trash\/([^/]+)\/(restore|permanent)$/.exec(url.pathname);
+        if (ownTrashItemMatch &&
+            ((ownTrashItemMatch[2] === 'restore' && request.method === 'POST') ||
+             (ownTrashItemMatch[2] === 'permanent' && request.method === 'DELETE'))) {
+          return handleOwnStorageTrashItem(
+            request,
+            env,
+            decodeURIComponent(ownTrashItemMatch[1]),
+            ownTrashItemMatch[2],
+          );
+        }
+        const ownFileTrashMatch = /^\/api\/admin\/own-storage\/files\/([^/]+)\/trash$/.exec(url.pathname);
+        if (ownFileTrashMatch && request.method === 'DELETE') {
+          try {
+            await callOwnStorageAction(env, `/api/files/${encodeURIComponent(decodeURIComponent(ownFileTrashMatch[1]))}`, 'DELETE');
+            return json({ success: true });
+          } catch (error) {
+            return json({ error: error.message }, 502);
+          }
+        }
+        return json({ error: 'Own Storage route not found.' }, 404);
       }
       if (url.pathname === '/api/admin/draft' && request.method === 'GET') {
         const auth = await requireAdminAuth(request, env);
@@ -2303,6 +3066,7 @@ async function handleGlobalSettingsPost(request, env) {
 async function handleMediaGet(url, request, env) {
   const key = decodeURIComponent(url.pathname.replace('/api/media/', ''));
   if (!key) return new Response('Missing key', { status: 400 });
+  if (key === OWN_STORAGE_CONFIG_KEY) return new Response('Not found', { status: 404 });
   try {
     if (!env.MEDIA_BUCKET) return new Response('R2 not configured', { status: 500 });
 
@@ -2405,7 +3169,7 @@ async function handleMediaList(url, env) {
     const limit = Math.min(parseInt(url.searchParams.get('limit') || '1000', 10) || 1000, 1000);
     const cursor = url.searchParams.get('cursor') || undefined;
     const listed = await env.MEDIA_BUCKET.list({ prefix, limit, cursor });
-    const objects = (listed.objects || []).map((obj) => ({
+    const objects = (listed.objects || []).filter(obj => obj.key !== OWN_STORAGE_CONFIG_KEY).map((obj) => ({
       key: obj.key,
       size: obj.size,
       uploaded: obj.uploaded ? obj.uploaded.toISOString() : null,

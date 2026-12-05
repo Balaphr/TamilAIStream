@@ -2,7 +2,7 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const icon=name=>`<svg aria-hidden="true"><use href="/assets/icons.svg#${name}"></use></svg>`;
-let csrf='',draft=null,publishedRevision=0,dirty=false,username='',currentTab='overview',editId=null,toastTimer;
+let csrf='',draft=null,publishedRevision=0,dirty=false,username='',currentTab='overview',editId=null,toastTimer,defaultStorageProvider='r2',itemAudioUpload=null,itemCoverUpload=null;
 let lib={query:'',filter:'all',page:1,size:15};
 const fallback='/assets/fallback-cover.jpg';
 function notify(s){const el=$('#toast');el.textContent=s;el.classList.add('visible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('visible'),3800)}
@@ -31,7 +31,17 @@ async function boot(){
   csrf=session.csrf;username=session.username;applySession(session);await loadDraft();showStudio();refreshBadges();
  }catch(e){$('#startup').innerHTML='<span>Could not open the studio. Check your connection and refresh.</span>'}
 }
-async function loadDraft(){await api('/api/admin/r2-reconcile',{method:'POST',body:{}});const data=await api('/api/admin/draft');draft=data.draft;if(!Array.isArray(draft.movies))draft.movies=[];publishedRevision=data.publishedRevision;dirty=false;}
+async function loadDraft(){
+ await api('/api/admin/r2-reconcile',{method:'POST',body:{}});
+ try{
+  const sync=await api('/api/admin/own-storage/reconcile',{method:'POST',body:{}});
+  if(sync.movedItems)notify(`${sync.movedItems} item(s) linked to Own Storage Trash were removed from the live library.`);
+ }catch(err){
+  console.error('Own Storage Trash sync failed:',err.message);
+  notify(`Own Storage sync failed: ${err.message}`);
+ }
+ const data=await api('/api/admin/draft');draft=data.draft;if(!Array.isArray(draft.movies))draft.movies=[];publishedRevision=data.publishedRevision;dirty=false;
+}
 let movieDraft=null;
 $('#login-form').addEventListener('submit',async e=>{
  e.preventDefault();noError($('#login-error'));const form=e.currentTarget,button=form.querySelector('button[type=submit]');button.disabled=true;
@@ -124,24 +134,49 @@ function renderLibrary(){
 }
 async function updateTrashBadge(){
  const badge=$('#trash-badge');if(!badge||!csrf)return;
- try{const data=await api('/api/admin/trash');const count=Array.isArray(data.items)?data.items.length:0;badge.textContent=count?String(count):'';badge.hidden=!count}
- catch(err){console.error('Could not refresh the Trash count:',err)}
+ let count=0;
+ try{
+  const status=await api('/api/admin/own-storage/status');
+  if(status.configured){const own=await api('/api/admin/own-storage/trash');count+=(own.items||[]).length}
+ }catch(err){console.error('Could not refresh Own Storage Trash count:',err)}
+ try{const data=await api('/api/admin/trash');count+=(Array.isArray(data.items)?data.items.length:0)}
+ catch(err){console.error('Could not refresh the Builder Trash count:',err)}
+ badge.textContent=count?String(count):'';badge.hidden=!count;
 }
 async function renderTrash(){
  const host=$('#trash-content');if(!host)return;
  host.innerHTML='<p class="empty-note">Loading Trash…</p>';
  try{
+  let storageStatus={configured:false,defaultProvider:'r2'},ownTrashError='';
+  try{storageStatus=await api('/api/admin/own-storage/status')}
+  catch(err){ownTrashError=err.message}
+  let ownItems=[];
+  if(storageStatus.configured){
+   try{
+    const own=await api('/api/admin/own-storage/trash');ownItems=Array.isArray(own.items)?own.items:[];
+    if(own.changed){
+     const latest=await api('/api/admin/draft');draft=latest.draft;publishedRevision=latest.publishedRevision;dirty=false;
+     renderOverview();renderLibrary();
+    }
+   }
+   catch(err){ownTrashError=err.message}
+  }
   const data=await api('/api/admin/trash'),items=Array.isArray(data.items)?data.items:[];
-  $('#trash-summary').textContent=`${items.length} deleted ${items.length===1?'item':'items'} · files remain in Cloudflare R2 until permanently deleted`;
+  $('#trash-summary').textContent=`${items.length} Builder item${items.length===1?'':'s'} in Trash · R2 and Own Storage files are retained until permanent deletion`;
   $('#trash-delete-all').disabled=!items.length;
-  const badge=$('#trash-badge');badge.textContent=items.length?String(items.length):'';badge.hidden=!items.length;
-  host.innerHTML=items.length?`<div class="library-panel"><div class="table-scroll"><table><thead><tr><th>DELETED ITEM</th><th>CLOUDFLARE FILES</th><th>DELETED</th><th>ACTIONS</th></tr></thead><tbody>${items.map(entry=>{
+  const badge=$('#trash-badge'),total=items.length+ownItems.length;badge.textContent=total?String(total):'';badge.hidden=!total;
+  const builderTable=items.length?`<div class="library-panel"><div class="table-scroll"><table><thead><tr><th>DELETED ITEM</th><th>STORAGE FILES</th><th>DELETED</th><th>ACTIONS</th></tr></thead><tbody>${items.map(entry=>{
    const files=Array.isArray(entry.files)?entry.files:[];
-   const filesLabel=files.length?files.map(file=>`${file.role==='audio'?'Audio':'Thumbnail'} ${file.missing?'missing':'in R2'}`).join(' · '):'No R2 media linked';
-   const missing=files.some(file=>file.missing);
+   const filesLabel=files.length?files.map(file=>{
+    const storage=file.provider==='own'?(file.inProviderTrash===false?'still stored in Own Storage':'in Own Storage Trash'):'in Cloudflare R2';
+    return `${file.role==='audio'?'Audio':'Thumbnail'} ${file.permanentlyDeleted?'permanently deleted':file.missing?'missing':storage}`;
+   }).join(' · '):'No uploaded media linked';
+   const unavailable=files.some(file=>file.missing||file.permanentlyDeleted);
    const deletedAt=entry.deletedAt?new Date(entry.deletedAt).toLocaleString():'—';
-   return `<tr><td><div class="table-item"><img src="${esc(entry.item?.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(entry.item?.name||'Deleted item')}</b><small>${esc(entry.item?.mediaType==='song'?'Song':'Station')} · ${esc(entry.source==='r2-external-delete'?'R2 file removed externally':'Moved to Trash')}</small></div></div></td><td>${esc(filesLabel)}${entry.missingAudio?' · unavailable':''}</td><td>${esc(deletedAt)}</td><td><div class="row-actions"><button class="button button-outline compact" data-trash-restore="${esc(entry.id)}" ${missing?'disabled title="Restore is unavailable because a linked R2 file is missing."':''}>Restore</button><button class="button button-outline danger compact" data-trash-purge="${esc(entry.id)}">Delete permanently</button></div></td></tr>`;
-  }).join('')}</tbody></table></div></div>`:'<div class="library-panel" style="padding:20px"><p class="empty-note">Trash is empty. Deleted songs and their Cloudflare files will appear here.</p></div>';
+   return `<tr><td><div class="table-item"><img src="${esc(entry.item?.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(entry.item?.name||'Deleted item')}</b><small>${esc(entry.item?.mediaType==='song'?'Song':'Station')} · ${esc(entry.source==='r2-external-delete'?'R2 file removed externally':'Moved to Trash')}</small></div></div></td><td>${esc(filesLabel)}${entry.missingAudio?' · unavailable':''}</td><td>${esc(deletedAt)}</td><td><div class="row-actions"><button class="button button-outline compact" data-trash-restore="${esc(entry.id)}" ${unavailable?'disabled title="Restore is unavailable because a linked file is missing or permanently deleted."':''}>Restore</button><button class="button button-outline danger compact" data-trash-purge="${esc(entry.id)}">Delete permanently</button></div></td></tr>`;
+  }).join('')}</tbody></table></div></div>`:'<div class="library-panel" style="padding:20px"><p class="empty-note">No Builder items are in Trash.</p></div>';
+  const ownTable=storageStatus.configured?`<div class="library-panel"><div class="panel-top"><div><h2>Own Storage Trash</h2><p>Files deleted outside this Builder. Restore or permanently delete them here.</p></div><button type="button" class="button button-outline danger compact" id="own-storage-trash-empty" ${ownItems.length?'':'disabled'}>Delete all permanently</button></div><div class="table-scroll"><table><thead><tr><th>FILE</th><th>CATEGORY</th><th>SIZE</th><th>DELETED</th><th>ACTIONS</th></tr></thead><tbody>${ownItems.length?ownItems.map(file=>`<tr><td>${esc(file.name)}<small>${esc(file.objectId)}</small></td><td>${esc(file.category||'—')}</td><td>${file.size?`${(file.size/1024/1024).toFixed(2)} MB`:'—'}</td><td>${file.deletedAt?esc(new Date(file.deletedAt).toLocaleString()):'—'}</td><td><div class="row-actions"><button class="button button-outline compact" data-own-trash-restore="${esc(file.objectId)}">Restore</button><button class="button button-outline danger compact" data-own-trash-purge="${esc(file.objectId)}">Delete permanently</button></div></td></tr>`).join(''):'<tr><td colspan="5"><p class="empty-note">Own Storage Trash is empty.</p></td></tr>'}</tbody></table></div></div>`:'';
+  host.innerHTML=`${builderTable}${ownTrashError?`<p class="form-error" role="alert">Could not load Own Storage Trash: ${esc(ownTrashError)}</p>`:''}${ownTable}`;
  }catch(err){host.innerHTML=`<p class="form-error" role="alert">${esc(err.message)}</p>`}
 }
 $('#library-search').addEventListener('input',e=>{lib.query=e.target.value;lib.page=1;renderLibrary()});
@@ -153,6 +188,9 @@ function editItem(id,defaultType='radio'){
  $('#item-name-label').textContent=x?.mediaType==='song'||defaultType==='song'?'Song title':'Name';
  $('#item-name').value=x?.name||'';$('#item-category').value=x?.category||'';$('#item-description').value=x?.description||'';
  $('#item-type').value=x?.mediaType||defaultType;$('#item-format').value=x?.format||'direct';$('#item-url').value=x?.streamUrl||'';$('#item-cover').value=x?.coverUrl||'';$('#item-lyrics').value=x?.lyrics||'';
+ const currentAudioProvider=x?.audioStorageProvider||(isR2MediaUrl(x?.streamUrl||'')?'r2':isOwnStorageUrl(x?.streamUrl||'')?'own':'');
+ $('#item-storage-provider').value=x?currentAudioProvider:'';
+ itemAudioUpload=null;itemCoverUpload=null;
  $('#item-artist').value=x?.artist||'';$('#item-movie').value=x?.movie||'';$('#item-director').value=x?.director||'';$('#item-singer').value=x?.singer||'';
  $('#item-language').value=x?.language||'Tamil';$('#item-genre').value=x?.genre||'Love';$('#item-year').value=x?.year||'';$('#item-decade').value=x?.decade||'';$('#item-duration').value=x?.duration||'';
  toggleSongFields();
@@ -182,14 +220,27 @@ $('#item-url').addEventListener('change',e=>{if(/\.m3u8(?:[?#]|$)/i.test(e.targe
 $('#use-original').addEventListener('click',()=>{const x=draft.items.find(a=>a.id===editId);if(x?.originalUrl?.startsWith('https://')){$('#item-url').value=x.originalUrl;$('#item-format').value=/\.m3u8(?:[?#]|$)/i.test(x.originalUrl)?'hls':'direct';notify('Reference URL added. Test it before publishing.')}});
 function isHttpsOrLocal(s){return !s||s.startsWith('https://')||/^\/(api\/media|uploads|radio|assets)\//.test(s)}
 function isR2MediaUrl(value){try{const url=new URL(value,location.origin);return url.origin===location.origin&&url.pathname.startsWith('/api/media/')}catch{return false}}
+function isOwnStorageUrl(value){try{const url=new URL(value);return url.origin==='https://tamil-storage.tamilai.stream'&&url.pathname.startsWith('/api/media/')}catch{return false}}
+function ownStorageObjectId(value){try{if(!isOwnStorageUrl(value))return'';return decodeURIComponent(new URL(value).pathname.slice('/api/media/'.length).replace(/\/+$/,''))}catch{return''}}
+function mediaStorageDetails(url,upload,oldUrl,oldProvider,oldObjectId,selectedProvider){
+ if(upload&&upload.url===url)return{provider:upload.provider,objectId:upload.objectId||''};
+ if(oldUrl&&url===oldUrl)return{provider:oldProvider||(isR2MediaUrl(url)?'r2':isOwnStorageUrl(url)?'own':'external'),objectId:oldObjectId||ownStorageObjectId(url)};
+ if(selectedProvider==='own'&&isOwnStorageUrl(url))return{provider:'own',objectId:ownStorageObjectId(url)};
+ if(selectedProvider==='r2'&&isR2MediaUrl(url))return{provider:'r2',objectId:''};
+ return{provider:'external',objectId:''};
+}
 $('#item-form').addEventListener('submit',async e=>{
  e.preventDefault();const err=$('#item-error');noError(err);const old=draft.items.find(x=>x.id===editId);
  const url=$('#item-url').value.trim(),cover=$('#item-cover').value.trim(),enabled=$('#item-enabled').checked;
  if(enabled&&!url){error(err,'Add a working HTTPS stream or audio URL before showing this item.');return}
  if(!isHttpsOrLocal(url)||!isHttpsOrLocal(cover)){error(err,'Use HTTPS or an uploaded file. Raw HTTP links cannot play on an HTTPS site.');return}
  const mediaType=$('#item-type').value;
- if(mediaType==='song'&&!old&&!isR2MediaUrl(url)){error(err,'Upload this song to Cloudflare R2 before adding it. Use the audio upload field to store and link the file.');return}
- if(mediaType==='song'&&!old&&cover&&!isR2MediaUrl(cover)){error(err,'Upload this thumbnail to Cloudflare R2 before adding it.');return}
+ const selectedProvider=$('#item-storage-provider').value;
+ const audioStorage=mediaStorageDetails(url,itemAudioUpload,old?.streamUrl,old?.audioStorageProvider,old?.audioObjectId,selectedProvider);
+ const coverStorage=mediaStorageDetails(cover,itemCoverUpload,old?.coverUrl,old?.coverStorageProvider,old?.coverObjectId,selectedProvider);
+ if(mediaType==='song'&&!old&&!selectedProvider){error(err,'Choose Cloudflare R2 or Own Storage before adding a song.');return}
+ if(mediaType==='song'&&!old&&audioStorage.provider!==selectedProvider){error(err,`Upload the song to the selected ${selectedProvider==='own'?'Own Storage':'Cloudflare R2'} provider before adding it.`);return}
+ if(mediaType==='song'&&!old&&cover&&coverStorage.provider!==selectedProvider){error(err,'Upload the thumbnail to the same storage provider selected for this song.');return}
  const songMetadata=mediaType==='song'?{
   artist:$('#item-artist').value.trim(),
   movie:$('#item-movie').value.trim(),
@@ -203,7 +254,7 @@ $('#item-form').addEventListener('submit',async e=>{
  }:{};
  if(mediaType==='song'&&!old&&(!songMetadata.artist||!songMetadata.movie)){error(err,'Add the artist and movie for this song.');return}
  const rank=Number($('#item-rank').value);if(!Number.isInteger(rank)||rank<0||rank>9999){error(err,'Featured order must be a whole number from 0 to 9999.');return}
- const item={id:old?.id||uuid(),sourceId:old?.sourceId||'',name:$('#item-name').value.trim(),category:$('#item-category').value.trim(),description:$('#item-description').value.trim(),streamUrl:url,originalUrl:old?.originalUrl||'',coverUrl:cover,lyrics:$('#item-lyrics').value.slice(0,5000),mediaType,format:$('#item-format').value,enabled,featured:$('#item-featured').checked,featuredRank:rank,testStatus:old&&old.streamUrl===url?old.testStatus:url?'admin-added':'needs-url',sourceNote:old?.sourceNote||'Added by the administrator; not independently tested.',...songMetadata};
+ const item={id:old?.id||uuid(),sourceId:old?.sourceId||'',name:$('#item-name').value.trim(),category:$('#item-category').value.trim(),description:$('#item-description').value.trim(),streamUrl:url,originalUrl:old?.originalUrl||'',coverUrl:cover,audioStorageProvider:audioStorage.provider,audioObjectId:audioStorage.objectId,coverStorageProvider:coverStorage.provider,coverObjectId:coverStorage.objectId,lyrics:$('#item-lyrics').value.slice(0,5000),mediaType,format:$('#item-format').value,enabled,featured:$('#item-featured').checked,featuredRank:rank,testStatus:old&&old.streamUrl===url?old.testStatus:url?'admin-added':'needs-url',sourceNote:old?.sourceNote||'Added by the administrator; not independently tested.',...songMetadata};
  if(!item.name||!item.category){error(err,'Name and category are required.');return}
  const sectionId=$('#item-section').value||'';
  if(sectionId)item.sectionId=sectionId;else delete item.sectionId;
@@ -221,14 +272,19 @@ $('#item-form').addEventListener('submit',async e=>{
  if(ok){$('#item-dialog').close();renderOverview();renderLibrary()}
  else error(err,'Could not save. Check the URL format and try again.');
 });
-async function uploadFile(file,kind){
+async function uploadFile(file,kind,provider=defaultStorageProvider){
  if(!file||file.size===0)throw new Error('No file selected or the file is empty.');
  const limit=kind==='audio'?50*1024*1024:8*1024*1024;
  if(file.size>limit)throw new Error(kind==='audio'?'Audio files must be 50 MB or smaller.':'Images must be 8 MB or smaller.');
+ if(provider==='own'){
+  const body=new FormData();body.append('category',kind==='audio'?'audio':'images');body.append('file',file);
+  notify('Uploading to Own Storage…');return api('/api/admin/own-storage/upload',{method:'POST',body});
+ }
+ if(provider!=='r2')throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');
  const body=new FormData();body.append('folder',kind==='audio'?'audio':'albums');body.append('file',file);notify('Uploading to Cloudflare R2…');return api('/api/upload',{method:'POST',body});
 }
-$('#item-audio-upload').addEventListener('change',async e=>{try{const out=await uploadFile(e.target.files[0],'audio');$('#item-url').value=out.url;$('#item-type').value='song';$('#item-format').value='direct';toggleSongFields();notify('Audio uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{e.target.value=''}});
-$('#item-cover-upload').addEventListener('change',async e=>{try{const out=await uploadFile(e.target.files[0],'image');$('#item-cover').value=out.url;$('#item-cover-preview').dataset.failed='';$('#item-cover-preview').src=out.url;notify('Image uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{e.target.value=''}});
+$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');const out=await uploadFile(e.target.files[0],'audio',provider);itemAudioUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{e.target.value=''}});
+$('#item-cover-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');const out=await uploadFile(e.target.files[0],'image',provider);itemCoverUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-cover').value=out.url;$('#item-cover-preview').dataset.failed='';$('#item-cover-preview').src=out.url;notify('Image uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{e.target.value=''}});
 $('#export-draft').addEventListener('click',()=>{const blob=new Blob([JSON.stringify(draft,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='tamilai-draft-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);notify('Draft exported. Back up uploaded files separately.')});
 $('#import-draft').addEventListener('change',async e=>{
  const file=e.target.files[0];if(!file)return;
@@ -298,9 +354,12 @@ document.addEventListener('click',async e=>{
  const close=e.target.closest('[data-close-dialog]');if(close){document.getElementById(close.dataset.closeDialog).close();return}
  const edit=e.target.closest('[data-edit]');if(edit){editItem(edit.dataset.edit);return}
  const restore=e.target.closest('[data-trash-restore]');if(restore){try{const result=await api('/api/admin/trash/restore',{method:'POST',body:{id:restore.dataset.trashRestore}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();await renderTrash();updateTrashBadge();notify('Item restored from Trash.')}catch(err){notify(err.message)}return}
- const purge=e.target.closest('[data-trash-purge]');if(purge){if(confirm('Permanently delete this Trash item and any Cloudflare R2 files that are not shared? This cannot be undone.')){try{const result=await api('/api/admin/trash/permanent-delete',{method:'POST',body:{id:purge.dataset.trashPurge}});await renderTrash();updateTrashBadge();notify(`Permanently deleted ${result.deletedItems} item(s) and ${result.deletedFiles} R2 file(s). ${result.retainedSharedFiles} shared file(s) were kept.`)}catch(err){notify(err.message)}}return}
- const purgeAll=e.target.closest('#trash-delete-all');if(purgeAll){if(confirm('Permanently delete every item in Trash and all unshared Cloudflare R2 files? This cannot be undone.')){try{const result=await api('/api/admin/trash/permanent-delete',{method:'POST',body:{all:true}});await renderTrash();updateTrashBadge();notify(`Permanently deleted ${result.deletedItems} item(s) and ${result.deletedFiles} R2 file(s). ${result.retainedSharedFiles} shared file(s) were kept.`)}catch(err){notify(err.message)}}return}
- const del=e.target.closest('[data-delete]');if(del){const x=draft.items.find(a=>a.id===del.dataset.delete);if(x&&confirm(`Move “${x.name}” to Trash? It will disappear from the live website immediately. Its Cloudflare R2 files will be kept until you permanently delete it.`)){if(dirty&&!await saveDraft(false))return;try{const result=await api('/api/admin/trash',{method:'POST',body:{itemId:x.id}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();updateTrashBadge();if(currentTab==='trash')await renderTrash();notify(result.removedFromLive?'Moved to Trash and removed from the live website.':'Moved to Trash. Cloudflare files are retained.')}catch(err){notify(err.message)}}return}
+ const purge=e.target.closest('[data-trash-purge]');if(purge){if(confirm('Permanently delete this Trash item and its unshared R2 or Own Storage files? This cannot be undone.')){try{const result=await api('/api/admin/trash/permanent-delete',{method:'POST',body:{id:purge.dataset.trashPurge}});await renderTrash();updateTrashBadge();notify(`Permanently deleted ${result.deletedItems} item(s) and ${result.deletedFiles} file(s). ${result.retainedSharedFiles} shared file(s) were kept.`)}catch(err){notify(err.message)}}return}
+ const purgeAll=e.target.closest('#trash-delete-all');if(purgeAll){if(confirm('Permanently delete every item in Builder Trash and all unshared R2 or Own Storage files? This cannot be undone.')){try{const result=await api('/api/admin/trash/permanent-delete',{method:'POST',body:{all:true}});await renderTrash();updateTrashBadge();notify(`Permanently deleted ${result.deletedItems} item(s) and ${result.deletedFiles} file(s). ${result.retainedSharedFiles} shared file(s) were kept.`)}catch(err){notify(err.message)}}return}
+ const ownRestore=e.target.closest('[data-own-trash-restore]');if(ownRestore){try{await api(`/api/admin/own-storage/trash/${encodeURIComponent(ownRestore.dataset.ownTrashRestore)}/restore`,{method:'POST',body:{}});await renderTrash();updateTrashBadge();notify('Own Storage file restored.')}catch(err){notify(err.message)}return}
+ const ownPurge=e.target.closest('[data-own-trash-purge]');if(ownPurge){if(confirm('Permanently delete this Own Storage file? This cannot be undone.')){try{await api(`/api/admin/own-storage/trash/${encodeURIComponent(ownPurge.dataset.ownTrashPurge)}/permanent`,{method:'DELETE'});await renderTrash();updateTrashBadge();notify('Own Storage file permanently deleted.')}catch(err){notify(err.message)}}return}
+ const ownPurgeAll=e.target.closest('#own-storage-trash-empty');if(ownPurgeAll){if(confirm('Permanently delete every file in Own Storage Trash, including files linked to Builder items? Those files cannot be restored.')){try{await api('/api/admin/own-storage/trash',{method:'DELETE'});await renderTrash();updateTrashBadge();notify('Own Storage Trash permanently deleted.')}catch(err){notify(err.message)}}return}
+ const del=e.target.closest('[data-delete]');if(del){const x=draft.items.find(a=>a.id===del.dataset.delete);if(x&&confirm(`Move “${x.name}” to Trash? It will disappear from the live website immediately. Uploaded files will move to their provider's Trash and remain restorable until permanently deleted.`)){if(dirty&&!await saveDraft(false))return;try{const result=await api('/api/admin/trash',{method:'POST',body:{itemId:x.id}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();updateTrashBadge();if(currentTab==='trash')await renderTrash();notify(result.removedFromLive?'Moved to Trash and removed from the live website.':'Moved to Trash. Uploaded files are retained in provider Trash.')}catch(err){notify(err.message)}}return}
  const toggle=e.target.closest('[data-toggle]');if(toggle){const x=draft.items.find(a=>a.id===toggle.dataset.toggle);if(!x)return;if(!x.streamUrl){editItem(x.id);notify('Add a working URL before showing this item.');return}x.enabled=!x.enabled;markDirty();if(await saveDraft()){renderLibrary();renderOverview()}return}
  const page=e.target.closest('[data-page]');if(page){lib.page+=page.dataset.page==='next'?1:-1;renderLibrary()}
 });
@@ -1189,8 +1248,11 @@ async function renderTeamSection(force){
 function renderStudioSettings(){
   const host=document.getElementById('preferences-content');if(!host)return;
   host.innerHTML='<p class="empty-note">Loading settings…</p>';
-  api('/api/admin/settings').then(d=>{
+  api('/api/admin/settings').then(async d=>{
     const s=d.settings||{}, f=d.features||{};
+    let ownStorage;
+    try{ownStorage=await api('/api/admin/own-storage/status');defaultStorageProvider=ownStorage.defaultProvider==='own'?'own':'r2'}
+    catch(e){ownStorage={status:'error',configured:false,error:e.message,defaultProvider:defaultStorageProvider}}
     const num=(key,label,hint,min,max)=>`<label class="field">${label}<input type="number" id="pref-${key}" value="${esc(s[key]??'')}" min="${min}" max="${max}"><small>${esc(hint||'')}</small></label>`;
     const text=(key,label,hint,max=160,full)=>`<label class="field ${full?'full':''}">${label}<input id="pref-${key}" maxlength="${max}" value="${esc(s[key]??'')}"><small>${esc(hint||'')}</small></label>`;
     const toggle=(key,label,hint)=>`<label class="check-row"><input type="checkbox" id="pref-${key}" ${s[key]!==false?'checked':''}><span><b>${esc(label)}</b><small>${esc(hint||'')}</small></span></label>`;
@@ -1258,7 +1320,19 @@ function renderStudioSettings(){
        <button type="button" class="button button-outline" id="pref-save-draft">Save to draft</button>
        <button type="submit" class="button button-primary" id="pref-save">Save &amp; apply now</button>
      </div>
-     </form>`;
+     </form>
+     <div class="design-panel"><div class="panel-top"><div><h2>Storage</h2><p>Choose the default for Builder image uploads and connect Own Storage independently from Cloudflare R2.</p></div><span class="panel-icon">🔒</span></div>
+       <div class="form-grid">
+         <label class="field">Default storage for website image uploads<select id="storage-default-provider"><option value="r2" ${ownStorage.defaultProvider!=='own'?'selected':''}>Cloudflare R2</option><option value="own" ${ownStorage.defaultProvider==='own'?'selected':''}>Own Storage</option></select><small>Song and station uploads also have a per-item storage choice. Existing media is never moved when this changes.</small></label>
+         <div class="field"><span>Own Storage connection</span><p><span id="own-storage-status" class="pill ${ownStorage.status==='connected'?'coral':ownStorage.status==='error'?'danger':'muted'}">${ownStorage.status==='connected'?'Connected':ownStorage.status==='error'?'Error':'Disconnected'}</span>${ownStorage.last4?` <small>Key ending ${esc(ownStorage.last4)}</small>`:''}</p></div>
+         <form id="own-storage-form" class="form-grid full">
+           <label class="field full">Own Storage API key<input id="own-storage-api-key" type="password" maxlength="400" autocomplete="new-password" placeholder="${ownStorage.configured?`Saved (••••${esc(ownStorage.last4||'')}) — leave blank to test the saved key`:'Enter your API key'}"><small>Sent only to the authenticated Worker over HTTPS. The Worker verifies it and stores it encrypted; it is never returned to the browser.</small></label>
+           <p id="own-storage-message" class="form-error full" role="alert" hidden></p>
+           <div class="dialog-actions full inline-actions"><button type="submit" class="button button-primary" id="own-storage-connect">Save and Test Connection</button><button type="button" class="button button-outline" id="own-storage-disconnect" ${ownStorage.configured?'':'disabled'}>Disconnect</button><button type="button" class="button button-outline" id="storage-provider-save">Save default provider</button></div>
+         </form>
+       </div>
+       <p class="fine-print">Cloudflare R2 remains available. Own Storage does not document storage-usage or active-file-list endpoints, so those totals are unavailable here. Builder items remain manageable, and provider Trash is shown in the Trash section.</p>
+     </div>`;
     const collect=()=>{
       const out={accessMode:document.getElementById('pref-accessMode').value,otpMode:document.getElementById('pref-otpMode').value};
       for(const key of ['brandName','brandTagline','contactEmail','supportPhone','payCurrency','upiId','upiName','maintenanceText','registrationsClosedText','celebrateMessage']){
@@ -1291,6 +1365,44 @@ function renderStudioSettings(){
     };
     document.getElementById('pref-form')?.addEventListener('submit',e=>{e.preventDefault();save('live')});
     document.getElementById('pref-save-draft')?.addEventListener('click',()=>save('draft'));
+    document.getElementById('own-storage-form')?.addEventListener('submit',async e=>{
+      e.preventDefault();
+      const input=document.getElementById('own-storage-api-key'),button=document.getElementById('own-storage-connect');
+      const message=document.getElementById('own-storage-message'),status=document.getElementById('own-storage-status');
+      button.disabled=true;message.hidden=true;
+      try{
+        const result=await api('/api/admin/own-storage/connect',{method:'POST',body:{apiKey:input.value}});
+        defaultStorageProvider=result.defaultProvider==='own'?'own':'r2';
+        document.getElementById('storage-default-provider').value=defaultStorageProvider;
+        input.placeholder=`Saved (••••${result.last4}) — leave blank to test the saved key`;
+        status.textContent='Connected';status.className='pill coral';
+        document.getElementById('own-storage-disconnect').disabled=false;
+        message.hidden=false;message.className='fine-print full';message.textContent='Connection verified and key saved securely.';
+        notify('Own Storage connected.');
+      }catch(err){
+        status.textContent='Error';status.className='pill danger';
+        error(message,err.message);
+      }finally{input.value='';button.disabled=false}
+    });
+    document.getElementById('own-storage-disconnect')?.addEventListener('click',async()=>{
+      if(!confirm('Disconnect Own Storage? This removes the saved encrypted key but does not delete any stored files.'))return;
+      const button=document.getElementById('own-storage-disconnect'),status=document.getElementById('own-storage-status'),input=document.getElementById('own-storage-api-key');
+      button.disabled=true;
+      try{
+        const result=await api('/api/admin/own-storage/disconnect',{method:'POST'});
+        status.textContent='Disconnected';status.className='pill muted';input.placeholder='Enter your API key';input.value='';
+        document.getElementById('own-storage-connect').disabled=false;
+        notify('Own Storage disconnected. Stored files were not changed.');
+      }catch(err){notify(err.message)}
+      finally{button.disabled=false}
+    });
+    document.getElementById('storage-provider-save')?.addEventListener('click',async e=>{
+      const button=e.currentTarget,provider=document.getElementById('storage-default-provider').value;
+      button.disabled=true;
+      try{await api('/api/admin/own-storage/provider',{method:'POST',body:{provider}});defaultStorageProvider=provider;notify('Default upload storage saved.')}
+      catch(err){notify(err.message)}
+      finally{button.disabled=false}
+    });
   }).catch(e=>{host.innerHTML=`<p class="empty-note">${esc(e.message)}</p>`});
 }
 

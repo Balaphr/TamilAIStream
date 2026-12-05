@@ -43,7 +43,7 @@
    <div id="help-content"><p class="empty-note">Loading messages…</p></div>
   </section>
   <section id="trash-view" class="tab-view" hidden>
-   <div class="title-row"><div><p class="overline">RECOVER OR REMOVE <span>✦</span></p><h1>Builder <span>Trash.</span></h1><p>Deleted songs stay off the live website. Restore them or permanently remove their unshared Cloudflare files.</p></div><button class="button button-outline danger" id="trash-delete-all" type="button" disabled>Delete all permanently</button></div>
+   <div class="title-row"><div><p class="overline">RECOVER OR REMOVE <span>✦</span></p><h1>Builder <span>Trash.</span></h1><p>Deleted songs stay off the live website. Restore them or permanently remove their unshared R2 or Own Storage files.</p></div><button class="button button-outline danger" id="trash-delete-all" type="button" disabled>Delete all Builder items permanently</button></div>
    <p class="library-summary" id="trash-summary">Loading deleted items…</p>
    <div id="trash-content"><p class="empty-note">Loading Trash…</p></div>
   </section>
@@ -68,6 +68,7 @@
     <label class="field full">Short description<input id="item-description" maxlength="180" placeholder="e.g. Your favourite throwback hits"></label>
     <label class="field">Content type<select id="item-type"><option value="radio">Live radio</option><option value="song">Song / recording</option></select></label>
     <label class="field">Player format<select id="item-format"><option value="direct">Direct audio (MP3 / AAC / file)</option><option value="hls">HLS (.m3u8)</option></select></label>
+    <label class="field full">Storage for uploaded media<select id="item-storage-provider"><option value="">Choose storage provider</option><option value="r2">Cloudflare R2</option><option value="own">Own Storage</option></select><small>Applies to the next audio or thumbnail upload. Existing media stays in its current storage.</small></label>
     <p id="song-details-heading" class="overline full song-only" hidden>Song details</p>
     <label class="field song-only" hidden>Artist<input id="item-artist" maxlength="120"></label>
     <label class="field song-only" hidden>Movie<input id="item-movie" maxlength="120"></label>
@@ -78,7 +79,7 @@
     <label class="field song-only" hidden>Year<input id="item-year" type="number" min="1930" max="2030"></label>
     <label class="field song-only" hidden>Music era<select id="item-decade"><option value="">None</option><option value="80s">80s</option><option value="90s">90s</option><option value="2k">2000s</option><option value="new">2010+</option></select></label>
     <label class="field song-only" hidden>Duration<input id="item-duration" maxlength="8" placeholder="3:45"></label>
-    <label class="field full">Stream or song URL <span>* when visible</span><div class="field-row"><input id="item-url" type="text" placeholder="https://... or an uploaded audio file"><label class="upload-button">Upload audio<input id="item-audio-upload" type="file" accept="audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/ogg,audio/flac,.mp3,.m4a,.aac,.wav,.ogg,.flac" hidden></label></div><small>Use an HTTPS direct audio link, HLS playlist or uploaded audio. HTTP sources need an authorised relay.</small></label>
+    <label class="field full">Stream or song URL <span>* when visible</span><div class="field-row"><input id="item-url" type="text" placeholder="https://... or an uploaded audio file"><label class="upload-button">Upload audio<input id="item-audio-upload" type="file" accept="audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/ogg,audio/flac,.mp3,.m4a,.aac,.wav,.ogg,.flac" hidden></label></div><small>Use an HTTPS direct audio link, HLS playlist or upload to the selected storage provider. HTTP sources need an authorised relay.</small></label>
     <div id="original-source" class="source-box full" hidden><div><b>App-listed source (reference only)</b><p id="original-value"></p><small id="original-note"></small></div><button type="button" class="button button-outline compact" id="use-original">Use URL</button></div>
     <label class="field full">Thumbnail image URL<div class="field-row"><input id="item-cover" type="text" placeholder="https://... or upload a thumbnail"><label class="upload-button">Upload image<input id="item-cover-upload" type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden></label></div><small>JPG, PNG, WebP or GIF, max 8 MB. If empty, a default cover is used.</small></label>
     <div class="cover-preview full"><img id="item-cover-preview" src="/assets/fallback-cover.jpg" alt="Thumbnail preview"><span>Thumbnail preview</span></div>
