@@ -229,7 +229,7 @@ const YTMusic = {
                         const s = JSON.parse(localStorage.getItem('adminSession') || 'null');
                         if (s && s.verified && s.token && s.expiry && s.expiry > Date.now()) isAdmin = true;
                     } catch (e) {}
-                    if (isAdmin) window.location.href = 'builder.html';
+                    if (isAdmin) window.location.href = '/builder';
                     else window.location.href = 'admin-login.html';
                 }
                 this.toggleMobileMenu(false);

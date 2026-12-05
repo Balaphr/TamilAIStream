@@ -1,128 +1,22 @@
-﻿# 🚀 Visual Builder - Quick Start Guide
+# Builder quick start
 
-## Getting Started in 5 Minutes
+Open `/builder` (or `/builder.html`) and sign in with the existing administrator credentials.
 
-### 1. Open the Builder
-```
-Open builder.html in your web browser
-```
+## Music and Cloudflare R2
 
-### 2. Understand the Interface
-```
-┌─────────────────────────────────────────────────────┐
-│ Toolbar: [Undo] [Redo] [Save] [Preview] [Publish] │
-├──────────┬──────────────────────┬───────────────────┤
-│ Elements │   Preview Canvas     │   Properties      │
-│ Tree     │   (Click to select)  │   Panel           │
-│          │                      │                   │
-│ ▼ Header │   [Website Preview]  │   [Edit Controls] │
-│   Logo   │                      │                   │
-│   Search │                      │   • Content       │
-│   Nav    │                      │   • Dimensions    │
-│          │                      │   • Colors        │
-│ ▼ Hero   │                      │   • Effects       │
-│   ...    │                      │   • Position      │
-│          │                      │                   │
-└──────────┴──────────────────────┴───────────────────┘
-```
+- Use **Music library → Add song** for the detailed song form (artist, movie, singer, director, language, genre, year, era, and duration). Use **Add station or song** for radio streams and general library edits.
+- Upload audio and artwork from either form; files go to the existing Cloudflare R2 bucket and use same-origin `/api/media/...` URLs. New songs must use R2-hosted audio; an uploaded thumbnail is optional.
+- Use **Sync existing Cloudflare R2 uploads** to add previously uploaded audio and matching artwork to the draft without re-uploading files.
+- Deleting a library item moves it to **Trash** and removes it from the live manifest immediately. Its R2 files remain until you restore it or permanently delete it from Trash.
+- Restore is available while all linked R2 files still exist. **Delete permanently** and **Delete all permanently** remove only files that are not shared by live items or other Trash entries.
+- If an audio object is deleted directly from R2, the scheduled reconciliation moves its song to Trash and removes it from the live site; missing thumbnails are cleared. Reconciliation also runs when the Builder opens. The scheduled check runs every 10 minutes.
+- **Save draft** stores the builder draft in R2. **Publish changes** updates `content-manifest.json` and creates a pre-publish version snapshot; Trash deletions and restores are applied live immediately.
+- Existing songs, stations, and other manifest data are retained when the builder publishes.
 
-### 3. Select an Element
-**Option A: Click in Preview**
-- Click directly on any element in the preview
-- Green border shows selection
+## Website design
 
-**Option B: Use Element Tree**
-- Click on element name in left sidebar
-- Organized by section
+The Design controls are saved to the published manifest's `siteSettings`. The public-site adapter reads those settings and the published music collections from the manifest.
 
-### 4. Edit Properties
-- **Content**: Change text, placeholders, titles
-- **Dimensions**: Set width, height
-- **Colors**: Pick text and background colors
-- **Typography**: Font, size, weight
-- **Effects**: Glass effect, shadows, animations
-- **Spacing**: Margin and padding
+## Cloudflare requirements
 
-### 5. Preview Changes
-```
-Click [Preview] button
-→ Opens full-screen preview
-→ Test on different devices
-→ Verify all changes
-```
-
-### 6. Publish
-```
-Click [Publish] button
-→ Changes saved to localStorage
-→ Live website updates immediately
-→ All tabs sync automatically
-```
-
-## Common Tasks
-
-### Change Header Color
-1. Select "Header" from element tree
-2. In Properties panel → Colors
-3. Click background color picker
-4. Choose new color
-5. Preview to verify
-6. Publish
-
-### Modify Search Bar
-1. Click search bar in preview
-2. Change "placeholder" text
-3. Adjust "width" to 500px
-4. Set border-radius to 25px
-5. Enable glass effect
-6. Publish
-
-### Hide a Section
-1. Find section in left sidebar
-2. Toggle the switch to OFF
-3. Preview to confirm
-4. Publish
-
-### Change Player Height
-1. Select "Music Player" from tree
-2. Find "height" property
-3. Set to 90px
-4. Preview
-5. Publish
-
-### Modify AI Assistant
-1. Select AI Assistant FAB
-2. Change position: bottom-left
-3. Adjust size to 60px
-4. Change color
-5. Publish
-
-## Pro Tips
-
-💡 **Save Drafts Often**: Click Save Draft regularly
-💡 **Use Undo**: Ctrl+Z to undo mistakes
-💡 **Test Mobile**: Always check mobile view
-💡 **Preview First**: Always preview before publishing
-💡 **One Change at a Time**: Make incremental changes
-💡 **Check Console**: Press F12 for debugging
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| Ctrl+Z | Undo last change |
-| Ctrl+Y | Redo change |
-| Ctrl+S | Save draft |
-| Delete | Remove element |
-| Escape | Deselect |
-
-## Need Help?
-
-- See `BUILDER-README.md` for detailed documentation
-- Check browser console (F12) for errors
-- Review element properties in right panel
-- Use preview mode to test changes
-
----
-
-**Ready to build?** Open `builder.html` and start creating!
+The Worker needs its `MEDIA_BUCKET` R2 binding and the existing admin HMAC secret. The attached builder's Team, API, payments/account-management, and password-management panels depend on the separate attached Node backend; those endpoints are not implemented by this Worker and return an explicit unavailable response. Analytics and the Help inbox use the existing Worker/R2 services.

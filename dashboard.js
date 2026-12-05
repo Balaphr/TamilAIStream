@@ -1336,7 +1336,7 @@
                 const s = JSON.parse(localStorage.getItem('adminSession') || 'null');
                 if (s && s.verified && s.token && s.expiry && s.expiry > Date.now()) isAdmin = true;
             } catch (e) {}
-            if (isAdmin) window.location.href = 'builder.html?auto=1';
+            if (isAdmin) window.location.href = '/builder?auto=1';
             else window.location.href = 'admin-login.html';
         });
         const fullBtn = $('ccFullPlayer');

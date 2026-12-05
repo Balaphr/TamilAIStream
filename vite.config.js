@@ -38,6 +38,20 @@ function skipVanillaTransform() {
   }
 }
 
+function builderRouteAlias() {
+  return {
+    name: 'builder-route-alias',
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        if (request.url && /^\/builder(?=\?|$)/.test(request.url)) {
+          request.url = request.url.replace(/^\/builder(?=\?|$)/, '/builder.html')
+        }
+        next()
+      })
+    }
+  }
+}
+
 function stampBuildVersion() {
   return {
     name: 'stamp-build-version',
@@ -134,7 +148,7 @@ function copyVanillaScripts() {
 export default defineConfig({
   root: '.',
   publicDir: 'public',
-  plugins: [stampBuildVersion(), skipVanillaTransform(), copyVanillaScripts()],
+  plugins: [stampBuildVersion(), skipVanillaTransform(), builderRouteAlias(), copyVanillaScripts()],
   build: {
     outDir: 'dist',
     rollupOptions: {

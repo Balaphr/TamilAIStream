@@ -517,7 +517,7 @@ const _pageLoaded = {};
 const _gbPageTitles = {
     dashboard: ['fa-gauge-high', 'Dashboard'],
     stations: ['fa-tower-broadcast', 'Radio Management'],
-    songs: ['fa-music', 'Add Songs'],
+    songs: ['fa-cloud-arrow-up', 'Cloudflare R2 Storage'],
     content: ['fa-layer-group', 'Content Management'],
     images: ['fa-images', 'Manage Images'],
     settings: ['fa-cog', 'Site Settings'],
@@ -3427,7 +3427,7 @@ function initBuilder() {
     // Initialize Application Builder
     if (typeof AppBuilder !== 'undefined') AppBuilder.init();
 
-    // Restore saved page position or default to dashboard
+    // Restore the last visited builder page, defaulting to Add Songs.
     const savedBuilderPage = localStorage.getItem('builder currentPage');
     const _pageIdMap = {
         'dashboard': 'dashboardPage', 'songs': 'songsPage', 'stations': 'stationsPage',
@@ -3447,7 +3447,7 @@ function initBuilder() {
     if (savedBuilderPage && _pageIdMap[savedBuilderPage] && document.getElementById(_pageIdMap[savedBuilderPage])) {
         navigateTo(savedBuilderPage, { _fromRefresh: true });
     } else {
-        navigateTo('dashboard');
+        navigateTo('songs');
     }
 
     // Save page on unload for refresh restoration

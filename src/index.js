@@ -9,6 +9,7 @@ import {
   handleAIToolsConfigGet,
   handleAIToolsTest
 } from './ai-tools-handler.js';
+import attachedBuilderSeed from './builder-seed.js';
 
 // ============================================================================
 // ADMIN SECURITY — HMAC-signed tokens, two-step verification, audit logging
@@ -455,6 +456,990 @@ async function requireAdminAuth(request, env) {
   return { authorized: true, admin: payload };
 }
 
+function getAdminTokenFromRequest(request) {
+  const authorization = request.headers.get('Authorization') || '';
+  if (authorization.startsWith('Bearer ')) return authorization.slice(7);
+  const cookie = (request.headers.get('Cookie') || '').match(/(?:^|;\s*)admin_session_token=([^;]+)/);
+  return cookie ? cookie[1] : '';
+}
+
+function loadBuilderSeed() {
+  return JSON.parse(JSON.stringify(attachedBuilderSeed));
+}
+
+async function loadRawContentManifest(env) {
+  if (!env.MEDIA_BUCKET) throw new Error('R2 is not configured.');
+  const object = await env.MEDIA_BUCKET.get('content-manifest.json');
+  return object ? JSON.parse(await object.text()) : { version: 1, data: {} };
+}
+
+function mapManifestItemToBuilder(item, mediaType, index) {
+  const streamUrl = item.audioUrl || item.streamUrl || item.url || item.stream || '';
+  const status = String(item.status || '').toLowerCase();
+  return {
+    id: String(item.id || `${mediaType}-${index}`),
+    name: String(item.name || item.title || item.songName || 'Untitled'),
+    category: String(item.category || item.genre || item.mood || 'Tamil'),
+    description: String(item.description || item.artist || item.singer || ''),
+    artist: String(item.artist || ''),
+    movie: String(item.movie || ''),
+    director: String(item.director || ''),
+    singer: String(item.singer || ''),
+    language: String(item.language || ''),
+    genre: String(item.genre || ''),
+    year: item.year ?? null,
+    decade: String(item.decade || ''),
+    duration: String(item.duration || ''),
+    mediaType,
+    format: item.format === 'hls' || /\.m3u8(?:$|[?#])/i.test(streamUrl) ? 'hls' : 'direct',
+    streamUrl,
+    coverUrl: String(item.coverUrl || item.thumbnail || item.albumCover || item.imageUrl || ''),
+    enabled: item.enabled !== false && item.isEnabled !== false && !['disabled', 'inactive', 'deleted', 'draft', 'pending'].includes(status),
+    featured: item.featured === true || item.isFeatured === true,
+    featuredRank: Number.isInteger(Number(item.featuredRank)) ? Number(item.featuredRank) : index,
+    lyrics: String(item.lyrics || ''),
+    sectionId: String(item.sectionId || ''),
+    sourceId: String(item.sourceId || ''),
+    originalUrl: String(item.originalUrl || ''),
+    sourceNote: String(item.sourceNote || ''),
+    testStatus: String(item.testStatus || ''),
+  };
+}
+
+function mergeBuilderItems(seedItems, manifest) {
+  const items = Array.isArray(seedItems) ? seedItems.map(item => ({ ...item })) : [];
+  const appendOrReplace = incoming => {
+    const match = items.findIndex(item =>
+      item.id === incoming.id ||
+      (item.streamUrl && incoming.streamUrl && item.streamUrl === incoming.streamUrl)
+    );
+    if (match < 0) items.push(incoming);
+    else items[match] = { ...items[match], ...incoming };
+  };
+  (Array.isArray(manifest.data?.stations) ? manifest.data.stations : [])
+    .forEach((item, index) => appendOrReplace(mapManifestItemToBuilder(item, 'radio', index)));
+  (Array.isArray(manifest.data?.songs) ? manifest.data.songs : [])
+    .forEach((item, index) => appendOrReplace(mapManifestItemToBuilder(item, 'song', index)));
+  return items;
+}
+
+async function readAttachedBuilderState(env) {
+  if (!env.MEDIA_BUCKET) throw new Error('R2 is not configured.');
+  const stored = await env.MEDIA_BUCKET.get('builder-draft.json');
+  if (stored) {
+    const state = JSON.parse(await stored.text());
+    if (state?.draft && Array.isArray(state.draft.items)) return state;
+    throw new Error('The saved builder draft is invalid.');
+  }
+
+  const [seed, manifest] = await Promise.all([loadBuilderSeed(), loadRawContentManifest(env)]);
+  const settings = { ...(seed.settings || {}), ...(manifest.data?.siteSettings || {}) };
+  const draft = {
+    ...seed,
+    revision: Number(seed.revision) || 1,
+    settings,
+    items: mergeBuilderItems(seed.items, manifest),
+    movies: Array.isArray(manifest.data?.moviesCollections) ? manifest.data.moviesCollections : (seed.movies || []),
+    upcoming: Array.isArray(manifest.data?.upcomingReleases) ? manifest.data.upcomingReleases : (seed.upcoming || []),
+    directors: Array.isArray(settings.directors) ? settings.directors : (seed.directors || []),
+    customSections: Array.isArray(settings.customSections) ? settings.customSections : (seed.customSections || []),
+    faq: Array.isArray(settings.faq) ? settings.faq : (seed.faq || []),
+  };
+  return { draft, publishedRevision: Number(manifest.builderRevision) || 0 };
+}
+
+async function saveAttachedBuilderState(env, state) {
+  await env.MEDIA_BUCKET.put('builder-draft.json', JSON.stringify(state), {
+    httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+  });
+}
+
+async function readAttachedBuilderTrash(env) {
+  const stored = await env.MEDIA_BUCKET.get('builder-trash.json');
+  if (!stored) return { version: 1, items: [], purgedIds: [], purgedKeys: [] };
+  const trash = JSON.parse(await stored.text());
+  if (!trash || !Array.isArray(trash.items)) throw new Error('The saved Builder Trash is invalid.');
+  if (!Array.isArray(trash.purgedIds)) trash.purgedIds = [];
+  if (!Array.isArray(trash.purgedKeys)) trash.purgedKeys = [];
+  return trash;
+}
+
+async function saveAttachedBuilderTrash(env, trash) {
+  await env.MEDIA_BUCKET.put('builder-trash.json', JSON.stringify(trash), {
+    httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+  });
+}
+
+async function createAttachedBuilderSnapshot(env, manifest, label) {
+  if (!Object.keys(manifest.data || {}).length) return;
+  const snapshotRequest = new Request('https://worker.internal/api/versions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label, savedBy: 'Builder', data: manifest.data || {}, globalSettings: manifest.globalSettings || {} }),
+  });
+  const snapshotResponse = await handleVersionsPost(snapshotRequest, env);
+  if (!snapshotResponse.ok) throw new Error('Could not create a pre-change backup.');
+}
+
+function mediaKeyFromUrl(value) {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    const pathname = new URL(value, 'https://builder.invalid').pathname;
+    const prefix = '/api/media/';
+    if (!pathname.startsWith(prefix)) return null;
+    return pathname.slice(prefix.length).split('/').map(decodeURIComponent).join('/');
+  } catch {
+    return null;
+  }
+}
+
+function itemMediaReferences(item) {
+  const values = [
+    { role: 'audio', url: item.streamUrl || item.audioUrl || item.url || '' },
+    { role: 'thumbnail', url: item.coverUrl || item.thumbnail || item.albumCover || item.imageUrl || '' },
+  ];
+  const seen = new Set();
+  return values.map(value => ({ ...value, key: mediaKeyFromUrl(value.url) }))
+    .filter(value => value.key && !seen.has(value.key) && seen.add(value.key));
+}
+
+function removeDeletedItemReferences(value, ids) {
+  if (Array.isArray(value)) {
+    return value
+      .filter(item => typeof item !== 'string' || !ids.has(item))
+      .map(item => removeDeletedItemReferences(item, ids));
+  }
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key,
+    key === 'itemIds' && Array.isArray(item)
+      ? item.filter(id => !ids.has(String(id)))
+      : removeDeletedItemReferences(item, ids),
+  ]));
+}
+
+function getBlockedBuilderIds(trash) {
+  const ids = new Set((trash.purgedIds || []).map(String));
+  for (const entry of trash.items) {
+    if (entry.status !== 'restoring' && entry.item?.id) ids.add(String(entry.item.id));
+  }
+  return ids;
+}
+
+function clearMissingMediaUrls(value, existingKeys) {
+  if (typeof value === 'string') {
+    const key = mediaKeyFromUrl(value);
+    return key && !existingKeys.has(key) ? '' : value;
+  }
+  if (Array.isArray(value)) return value.map(item => clearMissingMediaUrls(item, existingKeys));
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key,
+    clearMissingMediaUrls(item, existingKeys),
+  ]));
+}
+
+function convertBuilderItem(item, mediaType) {
+  return {
+    id: String(item.id),
+    name: String(item.name || 'Untitled'),
+    title: String(item.name || 'Untitled'),
+    category: String(item.category || 'Tamil'),
+    genre: String(item.genre || item.category || 'Tamil'),
+    description: String(item.description || ''),
+    artist: String(item.artist || ''),
+    movie: String(item.movie || ''),
+    director: String(item.director || ''),
+    singer: String(item.singer || ''),
+    language: String(item.language || ''),
+    year: item.year ?? null,
+    decade: String(item.decade || ''),
+    duration: String(item.duration || ''),
+    mediaType,
+    format: item.format === 'hls' ? 'hls' : 'direct',
+    streamUrl: String(item.streamUrl || ''),
+    audioUrl: String(item.streamUrl || ''),
+    coverUrl: String(item.coverUrl || ''),
+    thumbnail: String(item.coverUrl || ''),
+    albumCover: String(item.coverUrl || ''),
+    featured: item.featured === true,
+    featuredRank: Number(item.featuredRank) || 0,
+    sectionId: String(item.sectionId || ''),
+    inSection: Boolean(item.sectionId),
+    enabled: item.enabled !== false,
+    status: item.enabled === false ? 'inactive' : 'active',
+    lyrics: String(item.lyrics || ''),
+    sourceId: String(item.sourceId || ''),
+    originalUrl: String(item.originalUrl || ''),
+    sourceNote: String(item.sourceNote || ''),
+    testStatus: String(item.testStatus || ''),
+  };
+}
+
+async function publishAttachedBuilderDraft(env, state) {
+  const manifest = await loadRawContentManifest(env);
+  const draft = state.draft;
+  const trash = await readAttachedBuilderTrash(env);
+  const trashedIds = getBlockedBuilderIds(trash);
+  const activeItems = draft.items.filter(item => !trashedIds.has(String(item.id)));
+  const settings = removeDeletedItemReferences({
+    ...(draft.settings || {}),
+    directors: Array.isArray(draft.directors) ? draft.directors : [],
+    customSections: Array.isArray(draft.customSections) ? draft.customSections : [],
+    faq: Array.isArray(draft.faq) ? draft.faq : [],
+  }, trashedIds);
+  manifest.version = Number(manifest.version) || 1;
+  manifest.updatedAt = new Date().toISOString();
+  manifest.builderRevision = draft.revision;
+  await createAttachedBuilderSnapshot(env, manifest, 'Before studio publish');
+  manifest.data = {
+    ...(manifest.data || {}),
+    stations: activeItems.filter(item => item.mediaType !== 'song').map(item => convertBuilderItem(item, 'radio')),
+    songs: activeItems.filter(item => item.mediaType === 'song').map(item => convertBuilderItem(item, 'song')),
+    siteSettings: settings,
+    moviesCollections: removeDeletedItemReferences(Array.isArray(draft.movies) ? draft.movies : [], trashedIds),
+    upcomingReleases: Array.isArray(draft.upcoming) ? draft.upcoming : [],
+  };
+  await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
+    httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+  });
+  state.publishedRevision = draft.revision;
+  await saveAttachedBuilderState(env, state);
+  return manifest.updatedAt;
+}
+
+async function handleAttachedBuilderSession(request, env) {
+  const auth = await requireAdminAuth(request, env);
+  if (!auth.authorized) return json({ authenticated: false, configured: true });
+  return json({
+    authenticated: true,
+    csrf: getAdminTokenFromRequest(request),
+    username: auth.admin.email || 'Admin',
+    role: 'owner',
+    roleLabel: 'Owner',
+    permissions: ['publish', 'payments', 'staff'],
+  });
+}
+
+async function handleAttachedBuilderLogin(request, env) {
+  const body = await request.json();
+  const headers = new Headers(request.headers);
+  headers.delete('content-length');
+  headers.set('content-type', 'application/json');
+  const loginRequest = new Request(request.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ email: body.username, password: body.password }),
+  });
+  const resultResponse = await handleAuthValidate(loginRequest, env);
+  const result = await resultResponse.json();
+  if (!resultResponse.ok) return json({ error: result.error || 'Sign in failed.' }, resultResponse.status);
+  const response = json({
+    csrf: result.token,
+    username: result.user.email,
+    role: 'owner',
+    roleLabel: 'Owner',
+    permissions: ['publish', 'payments', 'staff'],
+  });
+  const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
+  response.headers.set('Set-Cookie', `admin_session_token=${result.token}; Path=/; Max-Age=${ADMIN_SESSION_TIMEOUT_MS / 1000}; HttpOnly; SameSite=Strict${secure}`);
+  return response;
+}
+
+async function handleAttachedBuilderDraftGet(env) {
+  try {
+    const state = await readAttachedBuilderState(env);
+    return json({ draft: state.draft, publishedRevision: state.publishedRevision });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderDraftPut(request, env) {
+  try {
+    const length = Number(request.headers.get('content-length') || 0);
+    if (length > 4 * 1024 * 1024) return json({ error: 'Draft exceeds the 4 MB limit.' }, 413);
+    const text = await request.text();
+    if (text.length > 4 * 1024 * 1024) return json({ error: 'Draft exceeds the 4 MB limit.' }, 413);
+    const draft = JSON.parse(text);
+    if (!draft || typeof draft !== 'object' || !draft.settings || typeof draft.settings !== 'object' || !Array.isArray(draft.items)) {
+      return json({ error: 'Invalid draft: settings and items are required.' }, 400);
+    }
+    if (draft.items.length > 2000) return json({ error: 'Draft cannot contain more than 2,000 library items.' }, 400);
+    const current = await readAttachedBuilderState(env);
+    const trash = await readAttachedBuilderTrash(env);
+    const trashedIds = getBlockedBuilderIds(trash);
+    if (draft.items.some(item => trashedIds.has(String(item.id)))) {
+      return json({ error: 'This draft contains an item in Trash. Reload the Builder or restore that item before saving.' }, 409);
+    }
+    draft.revision = Math.max(Number(current.draft.revision) || 0, Number(draft.revision) || 0) + 1;
+    const state = { draft, publishedRevision: current.publishedRevision };
+    await saveAttachedBuilderState(env, state);
+    return json({ draft, publishedRevision: state.publishedRevision });
+  } catch (error) {
+    return json({ error: error instanceof SyntaxError ? 'Draft must be valid JSON.' : error.message }, error instanceof SyntaxError ? 400 : 500);
+  }
+}
+
+async function handleAttachedBuilderPublish(request, env) {
+  try {
+    const state = await readAttachedBuilderState(env);
+    const body = await request.json();
+    if (Number(body.revision) !== Number(state.draft.revision)) {
+      return json({ error: 'The draft changed. Reload it before publishing.' }, 409);
+    }
+    const publishedAt = await publishAttachedBuilderDraft(env, state);
+    return json({ publishedRevision: state.publishedRevision, publishedAt });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function listAttachedR2Audio(env) {
+  const found = new Map();
+  for (const prefix of ['audio/', 'songs/', '']) {
+    let cursor;
+    do {
+      const page = await env.MEDIA_BUCKET.list({ prefix, limit: 1000, cursor });
+      for (const object of page.objects || []) {
+        if (/\.(mp3|wav|ogg|oga|aac|m4a|flac|opus|webm|m3u8)$/i.test(object.key)) found.set(object.key, object);
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+      if (found.size >= 5000) return [...found.values()];
+    } while (cursor);
+  }
+  return [...found.values()];
+}
+
+async function listAttachedR2Images(env) {
+  const found = new Map();
+  for (const prefix of ['albums/', 'images/']) {
+    let cursor;
+    do {
+      const page = await env.MEDIA_BUCKET.list({ prefix, limit: 1000, cursor });
+      for (const object of page.objects || []) {
+        if (/\.(jpe?g|png|gif|webp|avif)$/i.test(object.key)) found.set(object.key, object);
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+      if (found.size >= 5000) return [...found.values()];
+    } while (cursor);
+  }
+  return [...found.values()];
+}
+
+function itemMatchesManifestItem(manifestItem, builderItem) {
+  if (String(manifestItem.id || '') === String(builderItem.id || '')) return true;
+  if (manifestItem.id) return false;
+  const builderKey = mediaKeyFromUrl(builderItem.streamUrl || builderItem.audioUrl || builderItem.url || '');
+  const manifestKey = mediaKeyFromUrl(manifestItem.audioUrl || manifestItem.streamUrl || manifestItem.url || '');
+  return Boolean(builderKey && manifestKey && builderKey === manifestKey);
+}
+
+function itemReferenceIds(state, manifest, itemId) {
+  const collectionIds = new Set();
+  const sectionIds = new Set();
+  const findIds = (collections, output) => {
+    for (const collection of Array.isArray(collections) ? collections : []) {
+      if (Array.isArray(collection.itemIds) && collection.itemIds.map(String).includes(String(itemId))) {
+        output.add(String(collection.id || ''));
+      }
+    }
+  };
+  findIds(state.draft.movies, collectionIds);
+  findIds(manifest.data?.moviesCollections, collectionIds);
+  findIds(state.draft.customSections, sectionIds);
+  findIds(state.draft.settings?.customSections, sectionIds);
+  findIds(manifest.data?.siteSettings?.customSections, sectionIds);
+  return {
+    movieCollectionIds: [...collectionIds].filter(Boolean),
+    customSectionIds: [...sectionIds].filter(Boolean),
+  };
+}
+
+function addItemToReferencedCollections(collections, ids, itemId) {
+  const idSet = new Set((ids || []).map(String));
+  return (Array.isArray(collections) ? collections : []).map(collection => {
+    if (!idSet.has(String(collection.id || ''))) return collection;
+    const itemIds = Array.isArray(collection.itemIds) ? collection.itemIds.map(String) : [];
+    if (itemIds.includes(String(itemId))) return collection;
+    return { ...collection, itemIds: [...itemIds, String(itemId)] };
+  });
+}
+
+function appendTrashEntry(trash, item, options, existingKeys) {
+  const itemId = String(item.id || '');
+  const current = trash.items.find(entry => String(entry.item?.id || '') === itemId);
+  if (current) {
+    current.wasPublished = current.wasPublished || options.wasPublished === true;
+    return false;
+  }
+  const files = itemMediaReferences(item).map(file => ({
+    key: file.key,
+    role: file.role,
+    missing: !existingKeys.has(file.key),
+  }));
+  trash.items.unshift({
+    id: `trash-${crypto.randomUUID()}`,
+    item: { ...item },
+    deletedAt: new Date().toISOString(),
+    source: options.source || 'builder',
+    wasPublished: options.wasPublished === true,
+    files,
+    references: options.references || { movieCollectionIds: [], customSectionIds: [] },
+    ...(options.missingAudio ? { missingAudio: true } : {}),
+  });
+  return true;
+}
+
+async function listAttachedR2Keys(env) {
+  const keys = new Set();
+  let cursor;
+  do {
+    const page = await env.MEDIA_BUCKET.list({ limit: 1000, cursor });
+    for (const object of page.objects || []) keys.add(object.key);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys;
+}
+
+async function reconcileAttachedBuilderR2(env) {
+  if (!env.MEDIA_BUCKET) throw new Error('R2 is not configured.');
+  const [state, trash, manifest] = await Promise.all([
+    readAttachedBuilderState(env),
+    readAttachedBuilderTrash(env),
+    loadRawContentManifest(env),
+  ]);
+  const wasPublishedClean = Number(state.draft.revision) === Number(state.publishedRevision);
+  const [draftBefore, trashBefore] = [JSON.stringify(state.draft), JSON.stringify(trash)];
+  const originalDraftItems = state.draft.items.slice();
+  const existingKeys = await listAttachedR2Keys(env);
+
+  const trashedIds = getBlockedBuilderIds(trash);
+  for (const entry of trash.items) {
+    for (const file of entry.files || []) {
+      const missing = !existingKeys.has(String(file.key || ''));
+      if (file.missing !== missing) file.missing = missing;
+    }
+  }
+  const missingAudioKeys = new Set();
+  const removedIds = new Set(trashedIds);
+  const originalData = JSON.stringify(manifest.data || {});
+  const draftItems = [];
+
+  const trackMissing = (item, mediaType, isPublished) => {
+    const audioKey = mediaKeyFromUrl(item.streamUrl || item.audioUrl || item.url || '');
+    if (!audioKey || existingKeys.has(audioKey)) return false;
+    missingAudioKeys.add(audioKey);
+    const id = String(item.id || '');
+    if (id) removedIds.add(id);
+    const builderItem = mediaType ? mapManifestItemToBuilder(item, mediaType, 0) : item;
+    appendTrashEntry(trash, builderItem, {
+      source: 'r2-external-delete',
+      wasPublished: isPublished,
+      missingAudio: true,
+      references: itemReferenceIds(state, manifest, builderItem.id),
+    }, existingKeys);
+    return true;
+  };
+
+  for (const item of state.draft.items) {
+    if (trashedIds.has(String(item.id))) {
+      removedIds.add(String(item.id));
+      continue;
+    }
+    if (trackMissing(item, null, false)) continue;
+    const coverKey = mediaKeyFromUrl(item.coverUrl || '');
+    draftItems.push(coverKey && !existingKeys.has(coverKey) ? { ...item, coverUrl: '' } : item);
+  }
+  state.draft.items = draftItems;
+
+  for (const [mediaType, field] of [['radio', 'stations'], ['song', 'songs']]) {
+    const items = Array.isArray(manifest.data?.[field]) ? manifest.data[field] : [];
+    for (const item of items) {
+      const id = String(item.id || '');
+      if (id && trashedIds.has(id)) {
+        removedIds.add(id);
+        continue;
+      }
+      const builderItem = originalDraftItems.find(candidate => itemMatchesManifestItem(item, candidate));
+      trackMissing(builderItem || item, builderItem ? null : mediaType, true);
+    }
+  }
+
+  for (const field of ['stations', 'songs']) {
+    if (Array.isArray(manifest.data?.[field])) {
+      manifest.data[field] = manifest.data[field].filter(item => {
+        const id = String(item.id || '');
+        const audioKey = mediaKeyFromUrl(item.audioUrl || item.streamUrl || item.url || '');
+        return !trashedIds.has(id) && !missingAudioKeys.has(audioKey);
+      });
+    }
+  }
+  if (removedIds.size) {
+    state.draft = removeDeletedItemReferences(state.draft, removedIds);
+    manifest.data = removeDeletedItemReferences(manifest.data || {}, removedIds);
+  }
+  state.draft.settings = clearMissingMediaUrls(state.draft.settings || {}, existingKeys);
+  state.draft.movies = clearMissingMediaUrls(state.draft.movies || [], existingKeys);
+  state.draft.upcoming = clearMissingMediaUrls(state.draft.upcoming || [], existingKeys);
+  state.draft.directors = clearMissingMediaUrls(state.draft.directors || [], existingKeys);
+  state.draft.customSections = clearMissingMediaUrls(state.draft.customSections || [], existingKeys);
+  state.draft.faq = clearMissingMediaUrls(state.draft.faq || [], existingKeys);
+  manifest.data = clearMissingMediaUrls(manifest.data || {}, existingKeys);
+
+  const draftChanged = JSON.stringify(state.draft) !== draftBefore;
+  const trashChanged = JSON.stringify(trash) !== trashBefore;
+  const manifestChanged = JSON.stringify(manifest.data || {}) !== originalData;
+  let removed = 0;
+  for (const id of removedIds) {
+    if (!trashedIds.has(id)) removed++;
+  }
+
+  if (trashChanged) await saveAttachedBuilderTrash(env, trash);
+  if (draftChanged) state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+  if (manifestChanged && wasPublishedClean) state.publishedRevision = state.draft.revision;
+  if (manifestChanged) {
+    await createAttachedBuilderSnapshot(env, manifest, 'Before R2 media reconciliation');
+    manifest.updatedAt = new Date().toISOString();
+    manifest.builderRevision = state.draft.revision;
+    await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+    });
+  }
+  if (draftChanged) {
+    await saveAttachedBuilderState(env, state);
+  }
+  return { state, removed, updated: draftChanged || manifestChanged, trash };
+}
+
+async function handleAttachedBuilderR2Reconcile(env) {
+  try {
+    const result = await reconcileAttachedBuilderR2(env);
+    return json({ removed: result.removed, updated: result.updated });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderTrashGet(env) {
+  try {
+    const trash = await readAttachedBuilderTrash(env);
+    return json({ items: trash.items.slice().sort((a, b) => Date.parse(b.deletedAt || 0) - Date.parse(a.deletedAt || 0)) });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderTrashDelete(request, env) {
+  try {
+    const body = await request.json();
+    const itemId = String(body.itemId || '');
+    if (!itemId) return json({ error: 'A library item ID is required.' }, 400);
+    const [state, trash, manifest] = await Promise.all([
+      readAttachedBuilderState(env),
+      readAttachedBuilderTrash(env),
+      loadRawContentManifest(env),
+    ]);
+    if (trash.items.some(entry => String(entry.item?.id || '') === itemId)) {
+      return json({ error: 'This item is already in Trash.' }, 409);
+    }
+    const item = state.draft.items.find(candidate => String(candidate.id) === itemId);
+    if (!item) return json({ error: 'Library item not found.' }, 404);
+    const wasPublishedClean = Number(state.draft.revision) === Number(state.publishedRevision);
+    const publishedItems = [
+      ...(Array.isArray(manifest.data?.songs) ? manifest.data.songs : []),
+      ...(Array.isArray(manifest.data?.stations) ? manifest.data.stations : []),
+    ];
+    const wasPublished = publishedItems.some(candidate => itemMatchesManifestItem(candidate, item));
+    const entry = {
+      id: `trash-${crypto.randomUUID()}`,
+      item: { ...item },
+      deletedAt: new Date().toISOString(),
+      source: 'builder',
+      wasPublished,
+      files: await Promise.all(itemMediaReferences(item).map(async file => ({
+        key: file.key,
+        role: file.role,
+        missing: !(await env.MEDIA_BUCKET.head(file.key)),
+      }))),
+      references: itemReferenceIds(state, manifest, itemId),
+    };
+    const nextTrash = { ...trash, items: [entry, ...trash.items] };
+    state.draft.items = state.draft.items.filter(candidate => String(candidate.id) !== itemId);
+    state.draft = removeDeletedItemReferences(state.draft, new Set([itemId]));
+    state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+    if (wasPublished && wasPublishedClean) state.publishedRevision = state.draft.revision;
+    if (wasPublished) await createAttachedBuilderSnapshot(env, manifest, 'Before moving item to Trash');
+    await saveAttachedBuilderTrash(env, nextTrash);
+    if (wasPublished) {
+      for (const field of ['songs', 'stations']) {
+        const items = Array.isArray(manifest.data?.[field]) ? manifest.data[field] : [];
+        manifest.data[field] = items.filter(candidate => !itemMatchesManifestItem(candidate, item));
+      }
+      manifest.data = removeDeletedItemReferences(manifest.data || {}, new Set([itemId]));
+      manifest.updatedAt = new Date().toISOString();
+      manifest.builderRevision = state.draft.revision;
+      await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
+        httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+      });
+    }
+    await saveAttachedBuilderState(env, state);
+    return json({ item: entry, draft: state.draft, publishedRevision: state.publishedRevision, removedFromLive: wasPublished });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderTrashRestore(request, env) {
+  try {
+    const body = await request.json();
+    const trashId = String(body.id || '');
+    if (!trashId) return json({ error: 'A Trash item ID is required.' }, 400);
+    const [state, trash, manifest] = await Promise.all([
+      readAttachedBuilderState(env),
+      readAttachedBuilderTrash(env),
+      loadRawContentManifest(env),
+    ]);
+    const entry = trash.items.find(candidate => String(candidate.id) === trashId);
+    if (!entry) return json({ error: 'Trash item not found.' }, 404);
+    const missingFiles = [];
+    for (const file of itemMediaReferences(entry.item || {})) {
+      if (!(await env.MEDIA_BUCKET.head(file.key))) missingFiles.push(file.key);
+    }
+    if (missingFiles.length) {
+      return json({ error: 'Cannot restore because one or more Cloudflare R2 files are missing.', missingFiles }, 409);
+    }
+    const itemId = String(entry.item?.id || '');
+    if (!itemId) return json({ error: 'The saved Trash item has no library ID.' }, 500);
+    const alreadyActive = state.draft.items.some(item => String(item.id) === itemId);
+    if (alreadyActive && entry.status !== 'restoring') {
+      return json({ error: 'This item is already in the Builder library. Reload the page before restoring it.' }, 409);
+    }
+    const wasPublishedClean = Number(state.draft.revision) === Number(state.publishedRevision);
+    entry.status = 'restoring';
+    await saveAttachedBuilderTrash(env, trash);
+    if (!alreadyActive) {
+      state.draft.items.unshift({ ...entry.item });
+      state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+    }
+    if (entry.wasPublished && wasPublishedClean) state.publishedRevision = state.draft.revision;
+    state.draft.movies = addItemToReferencedCollections(state.draft.movies, entry.references?.movieCollectionIds, itemId);
+    state.draft.customSections = addItemToReferencedCollections(state.draft.customSections, entry.references?.customSectionIds, itemId);
+    state.draft.settings = {
+      ...(state.draft.settings || {}),
+      customSections: addItemToReferencedCollections(state.draft.settings?.customSections, entry.references?.customSectionIds, itemId),
+    };
+    if (entry.wasPublished) {
+      await createAttachedBuilderSnapshot(env, manifest, 'Before restoring item from Trash');
+      const field = entry.item.mediaType === 'song' ? 'songs' : 'stations';
+      const items = Array.isArray(manifest.data?.[field]) ? manifest.data[field] : [];
+      const publishedItem = convertBuilderItem(entry.item, entry.item.mediaType === 'song' ? 'song' : 'radio');
+      manifest.data[field] = [...items.filter(candidate => String(candidate.id || '') !== itemId), publishedItem];
+      manifest.data.moviesCollections = addItemToReferencedCollections(
+        manifest.data.moviesCollections, entry.references?.movieCollectionIds, itemId,
+      );
+      if (manifest.data.siteSettings) {
+        manifest.data.siteSettings.customSections = addItemToReferencedCollections(
+          manifest.data.siteSettings.customSections, entry.references?.customSectionIds, itemId,
+        );
+      }
+      manifest.updatedAt = new Date().toISOString();
+      manifest.builderRevision = state.draft.revision;
+      await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
+        httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+      });
+    }
+    await saveAttachedBuilderState(env, state);
+    trash.items = trash.items.filter(candidate => String(candidate.id) !== trashId);
+    await saveAttachedBuilderTrash(env, trash);
+    return json({ draft: state.draft, publishedRevision: state.publishedRevision, restored: entry.item });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+function collectMediaKeys(value, keys) {
+  if (typeof value === 'string') {
+    const key = mediaKeyFromUrl(value);
+    if (key) keys.add(key);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach(item => collectMediaKeys(item, keys));
+    return;
+  }
+  if (value && typeof value === 'object') {
+    Object.values(value).forEach(item => collectMediaKeys(item, keys));
+  }
+}
+
+async function handleAttachedBuilderTrashPurge(request, env) {
+  try {
+    const body = await request.json();
+    const [state, trash, manifest] = await Promise.all([
+      readAttachedBuilderState(env),
+      readAttachedBuilderTrash(env),
+      loadRawContentManifest(env),
+    ]);
+    const targets = body.all === true
+      ? trash.items.slice()
+      : trash.items.filter(entry => String(entry.id) === String(body.id || ''));
+    if (!body.all && !body.id) return json({ error: 'A Trash item ID or all=true is required.' }, 400);
+    if (!body.all && !targets.length) return json({ error: 'Trash item not found.' }, 404);
+
+    const trashIds = getBlockedBuilderIds(trash);
+    const activeKeys = new Set();
+    const activeDraft = { ...state.draft, items: state.draft.items.filter(item => !trashIds.has(String(item.id))) };
+    collectMediaKeys(activeDraft, activeKeys);
+    const activeManifestData = { ...(manifest.data || {}) };
+    for (const field of ['songs', 'stations']) {
+      if (Array.isArray(activeManifestData[field])) {
+        activeManifestData[field] = activeManifestData[field].filter(item => !trashIds.has(String(item.id || '')));
+      }
+    }
+    collectMediaKeys(activeManifestData, activeKeys);
+
+    const retainedTrashKeys = new Set();
+    const targetKeys = new Set();
+    for (const entry of trash.items) {
+      const keys = new Set([
+        ...(entry.files || []).map(file => String(file.key || '')).filter(Boolean),
+        ...itemMediaReferences(entry.item || {}).map(file => file.key),
+      ]);
+      for (const key of keys) {
+        if (targets.includes(entry)) targetKeys.add(key);
+        else retainedTrashKeys.add(key);
+      }
+    }
+    const sharedKeys = [...targetKeys].filter(key => activeKeys.has(key) || retainedTrashKeys.has(key));
+    const sharedKeySet = new Set(sharedKeys);
+    const deleteCandidates = [...targetKeys].filter(key => !sharedKeySet.has(key));
+    const existingR2Keys = await listAttachedR2Keys(env);
+    const presentKeys = deleteCandidates.filter(key => existingR2Keys.has(key));
+    await Promise.all(presentKeys.map(key => env.MEDIA_BUCKET.delete(key)));
+    trash.purgedIds = [...new Set([...trash.purgedIds.map(String), ...targets.map(entry => String(entry.item?.id || '')).filter(Boolean)])];
+    trash.purgedKeys = [...new Set([...trash.purgedKeys.map(String), ...targetKeys])];
+    trash.items = trash.items.filter(entry => !targets.includes(entry));
+    await saveAttachedBuilderTrash(env, trash);
+    return json({
+      deletedItems: targets.length,
+      deletedFiles: presentKeys.length,
+      retainedSharedFiles: sharedKeys.length,
+    });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderR2Sync(env) {
+  try {
+    const reconciliation = await reconcileAttachedBuilderR2(env);
+    const state = reconciliation.state;
+    const trash = await readAttachedBuilderTrash(env);
+    const trashedKeys = new Set(trash.items.flatMap(entry =>
+      (entry.files || []).map(file => String(file.key || '')).filter(Boolean)
+        .concat(itemMediaReferences(entry.item || {}).map(file => file.key))
+    ));
+    for (const key of trash.purgedKeys) trashedKeys.add(String(key));
+    const existing = new Set(state.draft.items.map(item => String(item.streamUrl || '')));
+    const [files, images] = await Promise.all([listAttachedR2Audio(env), listAttachedR2Images(env)]);
+    let added = 0;
+    for (const file of files) {
+      const encodedKey = file.key.split('/').map(encodeURIComponent).join('/');
+      const streamUrl = `/api/media/${encodedKey}`;
+      if (trashedKeys.has(file.key) || existing.has(streamUrl) || state.draft.items.some(item => item.streamUrl === streamUrl || item.streamUrl.endsWith(`/${encodedKey}`))) continue;
+      const filename = file.key.split('/').pop() || 'R2 upload';
+      const name = filename.replace(/^\d{10,}-/, '').replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'R2 upload';
+      const audioStamp = Number(/^(\d{10,})/.exec(filename)?.[1]) || new Date(file.uploaded).getTime();
+      const cover = images
+        .map(image => {
+          const imageName = image.key.split('/').pop() || '';
+          const stamp = Number(/^(\d{10,})/.exec(imageName)?.[1]) || new Date(image.uploaded).getTime();
+          return { image, distance: Math.abs(stamp - audioStamp) };
+        })
+        .filter(candidate => Number.isFinite(candidate.distance) && candidate.distance <= 60000)
+        .sort((a, b) => a.distance - b.distance)[0]?.image;
+      const coverUrl = cover
+        ? `/api/media/${cover.key.split('/').map(encodeURIComponent).join('/')}`
+        : '';
+      state.draft.items.unshift({
+        id: `r2-${file.key.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(-70)}`,
+        name, category: 'Tamil Songs', description: '', mediaType: 'song',
+        format: /\.m3u8$/i.test(file.key) ? 'hls' : 'direct', streamUrl, coverUrl,
+        enabled: true, featured: false, featuredRank: 100, lyrics: '', sectionId: '',
+        sourceId: '', originalUrl: '', sourceNote: 'Cloudflare R2 upload', testStatus: 'uploaded',
+      });
+      existing.add(streamUrl);
+      added++;
+    }
+    if (added) {
+      state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+      await saveAttachedBuilderState(env, state);
+    }
+    return json({
+      draft: state.draft,
+      publishedRevision: state.publishedRevision,
+      added,
+      removed: reconciliation.removed,
+    });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderSettings(request, env) {
+  try {
+    const state = await readAttachedBuilderState(env);
+    if (request.method === 'GET') {
+      const manifest = await loadRawContentManifest(env);
+      const helpObject = await env.MEDIA_BUCKET.get('builder-help-inbox.json');
+      const helpTickets = helpObject ? JSON.parse(await helpObject.text()) : [];
+      return json({
+        settings: state.draft.settings,
+        site: { revision: state.publishedRevision, publishedAt: manifest.updatedAt || null },
+        features: {},
+        storage: { items: state.draft.items.length, users: 0, orders: 0, help: Array.isArray(helpTickets) ? helpTickets.length : 0 },
+        otp: { mode: 'demo', webhook: false },
+      });
+    }
+
+    const body = await request.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Invalid settings payload.' }, 400);
+    state.draft.settings = { ...state.draft.settings, ...body };
+    state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+    const mode = new URL(request.url).searchParams.get('mode') === 'draft' ? 'draft' : 'live';
+    await saveAttachedBuilderState(env, state);
+    if (mode === 'live') await publishAttachedBuilderDraft(env, state);
+    return json({ ok: true, mode, revision: state.draft.revision, settings: state.draft.settings });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderAnalytics(env) {
+  try {
+    const [manifest, aggregateResponse, realtimeResponse, helpObject] = await Promise.all([
+      loadRawContentManifest(env),
+      handleAnalyticsAggregateGet(env),
+      handleAnalyticsRealtimeGet(env),
+      env.MEDIA_BUCKET.get('builder-help-inbox.json'),
+    ]);
+    const aggregate = await aggregateResponse.json();
+    const realtime = await realtimeResponse.json();
+    const helpTickets = helpObject ? JSON.parse(await helpObject.text()) : [];
+    const now = new Date();
+    const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const rawResponse = await handleAnalyticsRawGet(env, `https://worker.internal/api/analytics/raw?from=${midnight}&limit=5000`);
+    const rawEvents = await rawResponse.json();
+    const liveSongs = (manifest.data?.songs || []).filter(item => item.enabled !== false && item.status !== 'inactive').length;
+    const liveStations = (manifest.data?.stations || []).filter(item => item.enabled !== false && item.status !== 'inactive').length;
+    return json({
+      summary: {
+        songs: liveSongs,
+        stations: liveStations,
+        members: Number(aggregate.uniqueUsers) || 0,
+        online: Number(realtime.activeUsers) || 0,
+        playsToday: Array.isArray(rawEvents) ? rawEvents.filter(event => ['song_play', 'fm_play'].includes(event.event)).length : 0,
+        secondsToday: 0,
+        helpOpen: Array.isArray(helpTickets) ? helpTickets.filter(ticket => ticket.status !== 'answered').length : 0,
+      },
+    });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderListeners(env) {
+  try {
+    const [aggregateResponse, realtimeResponse] = await Promise.all([
+      handleAnalyticsAggregateGet(env),
+      handleAnalyticsRealtimeGet(env),
+    ]);
+    const aggregate = await aggregateResponse.json();
+    const realtime = await realtimeResponse.json();
+    const active = [
+      ...(realtime.songs || []).map(item => ({ currentSong: item.title || 'Song', playing: true, status: 'online' })),
+      ...(realtime.fms || []).map(item => ({ currentSong: item.name || 'Radio station', playing: true, status: 'online' })),
+    ];
+    return json({
+      listeners: active,
+      feed: [],
+      counts: {
+        online: Number(realtime.activeUsers) || 0,
+        playing: active.length,
+        members: Number(aggregate.uniqueUsers) || 0,
+        loggedOut: 0,
+        guests: 0,
+      },
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handlePublicHelpSubmission(request, env) {
+  try {
+    if (!env.MEDIA_BUCKET) return json({ error: 'Help inbox storage is not configured.' }, 500);
+    const body = await request.json();
+    const question = String(body.question || '').trim();
+    const name = String(body.name || '').trim().slice(0, 60);
+    const email = String(body.email || '').trim().slice(0, 160);
+    if (question.length < 10 || question.length > 2000) return json({ error: 'Please enter a question between 10 and 2,000 characters.' }, 400);
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'Please enter a valid email address.' }, 400);
+    const object = await env.MEDIA_BUCKET.get('builder-help-inbox.json');
+    const tickets = object ? JSON.parse(await object.text()) : [];
+    if (!Array.isArray(tickets)) throw new Error('Help inbox data is invalid.');
+    const ticket = {
+      id: crypto.randomUUID(),
+      question,
+      name,
+      email,
+      status: 'new',
+      note: '',
+      createdAt: new Date().toISOString(),
+    };
+    tickets.unshift(ticket);
+    await env.MEDIA_BUCKET.put('builder-help-inbox.json', JSON.stringify(tickets.slice(0, 1000)), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+    });
+    const manifest = await loadRawContentManifest(env);
+    return json({ success: true, thanks: manifest.data?.siteSettings?.helpThanksText || 'Thanks! We will get back to you soon.' });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
+async function handleAttachedBuilderHelp(request, env, ticketId = '') {
+  try {
+    if (!env.MEDIA_BUCKET) return json({ error: 'Help inbox storage is not configured.' }, 500);
+    const object = await env.MEDIA_BUCKET.get('builder-help-inbox.json');
+    const tickets = object ? JSON.parse(await object.text()) : [];
+    if (!Array.isArray(tickets)) throw new Error('Help inbox data is invalid.');
+    if (request.method === 'GET') {
+      return json({ tickets, open: tickets.filter(ticket => ticket.status !== 'answered').length });
+    }
+    const index = tickets.findIndex(ticket => ticket.id === ticketId);
+    if (index < 0) return json({ error: 'Help message not found.' }, 404);
+    if (request.method === 'DELETE') {
+      tickets.splice(index, 1);
+    } else {
+      const body = await request.json();
+      if (body.status !== undefined) {
+        if (!['new', 'answered'].includes(body.status)) return json({ error: 'Invalid help message status.' }, 400);
+        tickets[index].status = body.status;
+      }
+      if (body.note !== undefined) tickets[index].note = String(body.note).slice(0, 2000);
+    }
+    await env.MEDIA_BUCKET.put('builder-help-inbox.json', JSON.stringify(tickets), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+    });
+    return json({ success: true });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
 const REDIRECTS = {
   '/': '/index.html',
   '/login': '/login.html',
@@ -556,6 +1541,112 @@ export default {
       // ─── Cross-device login validation (same credentials as admin) ───
       if (url.pathname === '/api/auth/validate' && request.method === 'POST') {
         return handleAuthValidate(request, env);
+      }
+
+      if (url.pathname === '/api/admin/session' && request.method === 'GET') {
+        return handleAttachedBuilderSession(request, env);
+      }
+      if (url.pathname === '/api/admin/login' && request.method === 'POST') {
+        return handleAttachedBuilderLogin(request, env);
+      }
+      if (url.pathname === '/api/admin/logout' && request.method === 'POST') {
+        const response = json({ success: true });
+        const secure = url.protocol === 'https:' ? '; Secure' : '';
+        response.headers.set('Set-Cookie', `admin_session_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict${secure}`);
+        return response;
+      }
+      if (url.pathname === '/api/site' && request.method === 'GET') {
+        try {
+          const state = await readAttachedBuilderState(env);
+          return json({ settings: state.draft.settings });
+        } catch (error) {
+          return json({ error: error.message }, 500);
+        }
+      }
+      if (url.pathname === '/api/admin/draft' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderDraftGet(env);
+      }
+      if (url.pathname === '/api/admin/draft' && request.method === 'PUT') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderDraftPut(request, env);
+      }
+      if (url.pathname === '/api/admin/publish' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderPublish(request, env);
+      }
+      if (url.pathname === '/api/admin/r2-sync' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderR2Sync(env);
+      }
+      if (url.pathname === '/api/admin/r2-reconcile' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderR2Reconcile(env);
+      }
+      if (url.pathname === '/api/admin/trash' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderTrashGet(env);
+      }
+      if (url.pathname === '/api/admin/trash' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderTrashDelete(request, env);
+      }
+      if (url.pathname === '/api/admin/trash/restore' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderTrashRestore(request, env);
+      }
+      if (url.pathname === '/api/admin/trash/permanent-delete' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderTrashPurge(request, env);
+      }
+      if (url.pathname === '/api/admin/settings' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderSettings(request, env);
+      }
+      if (url.pathname === '/api/admin/settings' && request.method === 'PUT') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderSettings(request, env);
+      }
+      if (url.pathname === '/api/admin/analytics' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderAnalytics(env);
+      }
+      if (url.pathname === '/api/admin/listeners' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderListeners(env);
+      }
+      if (url.pathname === '/api/admin/help' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderHelp(request, env);
+      }
+      const builderHelpMatch = url.pathname.match(/^\/api\/admin\/help\/([^/]+)$/);
+      if (builderHelpMatch && ['PUT', 'DELETE'].includes(request.method)) {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleAttachedBuilderHelp(request, env, decodeURIComponent(builderHelpMatch[1]));
+      }
+      if (url.pathname === '/api/help' && request.method === 'POST') {
+        return handlePublicHelpSubmission(request, env);
+      }
+      if (/^\/api\/admin\/(payments|staff|team)(\/|$)/.test(url.pathname) ||
+          (url.pathname === '/api/admin/password' && request.method === 'POST')) {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return json({ error: 'This account-management feature belongs to the attached Node backend and is not available in the Cloudflare Worker.' }, 501);
       }
 
       // ─── AI Tools API Endpoints ───
@@ -710,24 +1801,25 @@ export default {
         return new Response(null, { status: 204, headers: corsHeaders() });
       }
 
-      if (REDIRECTS[url.pathname]) {
-        const newPath = REDIRECTS[url.pathname];
-        const newUrl = new URL(url.origin + newPath);
-        const assetReq = new Request(newUrl.toString(), request);
-        const resp = await env.ASSETS.fetch(assetReq);
-        if (resp.ok) return wrapResponse(resp, newPath, env);
-      }
-
       // ─── Server-side admin page protection ───
       // Admin/builder pages require a valid admin session token in cookie
-      const adminPages = ['/admin.html', '/builder.html', '/admin-upload.html'];
-      if (adminPages.includes(url.pathname)) {
+      const protectedPath = url.pathname === '/builder' ? '/builder.html' : url.pathname;
+      const adminPages = ['/admin.html', '/admin-upload.html'];
+      if (adminPages.includes(protectedPath)) {
         const auth = await requireAdminAuth(request, env);
         if (!auth.authorized) {
           // Redirect unauthorized users to login page
           const loginUrl = new URL(url.origin + '/admin-login.html');
           return Response.redirect(loginUrl.toString(), 302);
         }
+      }
+
+      if (REDIRECTS[url.pathname]) {
+        const newPath = REDIRECTS[url.pathname];
+        const newUrl = new URL(url.origin + newPath);
+        const assetReq = new Request(newUrl.toString(), request);
+        const resp = await env.ASSETS.fetch(assetReq);
+        if (resp.ok) return wrapResponse(resp, newPath, env);
       }
 
       const resp = await env.ASSETS.fetch(request);
@@ -750,7 +1842,14 @@ export default {
   // items in the Builder manifest into the Trash. This keeps the live news
   // section fresh without manual cleanup.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runNewsAutoCleanup(env));
+    ctx.waitUntil((async () => {
+      await runNewsAutoCleanup(env);
+      try {
+        await reconcileAttachedBuilderR2(env);
+      } catch (error) {
+        console.error('Builder R2 reconciliation failed:', error);
+      }
+    })());
   },
 };
 
@@ -867,7 +1966,7 @@ async function handleUpload(request, env, url) {
       httpMetadata: { contentType: mime, cacheControl: 'no-cache, no-store, must-revalidate' },
     });
 
-    const publicUrl = `${url.origin}/api/media/${key}`;
+    const publicUrl = `/api/media/${key}`;
 
     return json({
       success: true,

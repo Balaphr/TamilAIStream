@@ -45,6 +45,14 @@
             id,
             name: firstValue(item, ['name', 'title', 'songName']) || 'Untitled',
             description: firstValue(item, ['description', 'artist', 'singer', 'freq', 'city']),
+            artist: firstValue(item, ['artist']),
+            movie: firstValue(item, ['movie']),
+            director: firstValue(item, ['director']),
+            singer: firstValue(item, ['singer']),
+            language: firstValue(item, ['language']),
+            year: item.year ?? null,
+            decade: firstValue(item, ['decade']),
+            duration: firstValue(item, ['duration']),
             category: firstValue(item, ['genre', 'category', 'mood']) || 'Tamil',
             mediaType,
             streamUrl,
@@ -52,7 +60,7 @@
             coverUrl: firstValue(item, ['coverUrl', 'thumbnail', 'albumCover', 'imageUrl', 'image']) || FALLBACK_COVER,
             featured: isFeatured,
             featuredRank: Number.isFinite(featureRank) ? featureRank : index,
-            inSection: item.inSection === true
+            inSection: item.inSection === true || Boolean(item.sectionId)
         };
     }
 
@@ -77,6 +85,7 @@
             ...allStations.map((item, index) => asSiteItem(item, 'radio', index, featuredIds, hasExplicitFeatured)),
             ...songs.map((item, index) => asSiteItem(item, 'song', index, featuredIds, hasExplicitFeatured))
         ].filter(Boolean);
+        const savedSettings = global.DataStore?.getSiteSettings?.() || {};
 
         return {
             settings: {
@@ -115,9 +124,15 @@
                     subtitle: 'Tamil songs from your library.'
                 },
                 sectionOrder: ['featured', 'radio', 'songs'],
-                moviesEnabled: false
+                moviesEnabled: false,
+                ...savedSettings
             },
             items,
+            movies: readStore('getMoviesCollections'),
+            upcoming: readStore('getUpcomingReleases'),
+            directors: Array.isArray(savedSettings.directors) ? savedSettings.directors : [],
+            customSections: Array.isArray(savedSettings.customSections) ? savedSettings.customSections : [],
+            faq: Array.isArray(savedSettings.faq) ? savedSettings.faq : [],
             plans: [],
             access: {
                 role: 'guest',
