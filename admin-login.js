@@ -82,15 +82,28 @@ loginForm?.addEventListener('submit', async (e) => {
         if (data.token) {
             // Store the token in sessionStorage and set loggedIn flag
             try {
-                ssSet(K.TOKEN, data.token);
-                lsSet(K.LOGGED_IN, 'true');
-                lsSet(K.USER, JSON.stringify({
+                sessionStorage.setItem('tamilAIStream_sessionToken', data.token);
+                localStorage.setItem('tamilAIStream_loggedIn', 'true');
+                localStorage.setItem('tamilAIStream_user', JSON.stringify({
                     uid: 'admin-verified',
-                    email: ADMIN_EMAIL,
+                    email: _pendingEmail || 'admin@tamilaistream.com',
                     name: 'Admin',
                     isAdmin: true,
-                    expiry: Date.now() + SESSION_DURATION
+                    role: 'admin',
+                    expiry: Date.now() + 86400000
                 }));
+                // Also create adminSession for Auth.isAdmin() compatibility
+                var adminSessionData = {
+                    username: _pendingEmail || 'admin@tamilaistream.com',
+                    email: _pendingEmail || 'admin@tamilaistream.com',
+                    displayName: 'Admin',
+                    role: 'admin',
+                    verified: true,
+                    token: data.token,
+                    loginTime: Date.now(),
+                    expiry: Date.now() + 86400000
+                };
+                localStorage.setItem('adminSession', JSON.stringify(adminSessionData));
                 showToast('Admin login successful.', 'success');
                 // Redirect to admin panel
                 window.location.replace('admin.html');

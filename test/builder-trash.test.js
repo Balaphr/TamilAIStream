@@ -621,3 +621,235 @@ test('Own Storage status reports a decrypt error after ADMIN_HMAC_SECRET rotates
     globalThis.fetch = originalFetch;
   }
 });
+
+
+function ownProviderMock(options = {}) {
+  const { health = { status: 'online', storage: 'connected' }, trash = [], uploadStatus = () => 200, baseUrl = 'https://tamil-storage.tamilai.stream' } = options;
+  const calls = [];
+  let seq = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    const method = init.method || 'GET';
+    const headers = new Headers(init.headers || {});
+    calls.push({ method, path: url.pathname, host: url.origin, apiKey: headers.get('x-api-key'), range: headers.get('range') });
+    if (url.pathname === '/api/health') return Response.json(health);
+    if (url.pathname === '/api/verify') return new Response(null, { status: 200 });
+    if (url.pathname === '/api/trash' && method === 'GET') return Response.json(trash);
+    const uploadMatch = /^\/api\/upload\/(.+)$/.exec(url.pathname);
+    if (uploadMatch && method === 'POST') {
+      const category = decodeURIComponent(uploadMatch[1]);
+      const status = uploadStatus(category);
+      if (status !== 200) return new Response(JSON.stringify({ detail: 'unknown category' }), { status, headers: { 'content-type': 'application/json' } });
+      seq += 1;
+      const objectId = `${category}-${seq}`;
+      return Response.json({ object_id: objectId, url: `${baseUrl}/api/media/${objectId}` });
+    }
+    if (url.pathname.startsWith('/api/media/')) return new Response('x', { status: 206 });
+    return new Response(null, { status: 404 });
+  };
+  return { calls, restore: () => { globalThis.fetch = originalFetch; } };
+}
+
+async function uploadOwn(env, token, category, fileName = 'track.mp3', type = 'audio/mpeg') {
+  const form = new FormData();
+  form.append('category', category);
+  form.append('file', new Blob(['audio bytes'], { type }), fileName);
+  const response = await worker.fetch(new Request('https://test.local/api/admin/own-storage/upload', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: form,
+  }), env);
+  return { response, data: await response.json() };
+}
+
+test('Own Storage health endpoint reports live service status and requires admin auth', async () => {
+  const { env, token } = await setup([]);
+  const mock = ownProviderMock();
+  try {
+    const health = await request(env, '/api/admin/own-storage/health', 'GET', undefined, token);
+    assert.equal(health.response.status, 200);
+    assert.equal(health.data.ok, true);
+    assert.equal(health.data.reachable, true);
+    assert.equal(health.data.status, 'online');
+    assert.equal(health.data.storage, 'connected');
+    assert.equal(health.data.baseUrl, 'https://tamil-storage.tamilai.stream');
+    assert.ok(health.data.checkedAt);
+    assert.equal(health.data.error, undefined);
+
+    const anonymous = await request(env, '/api/admin/own-storage/health', 'GET');
+    assert.equal(anonymous.response.status, 401);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage health endpoint reports an unreachable service without failing', async () => {
+  const { env, token } = await setup([]);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('network down'); };
+  try {
+    const health = await request(env, '/api/admin/own-storage/health', 'GET', undefined, token);
+    assert.equal(health.response.status, 200);
+    assert.equal(health.data.ok, false);
+    assert.equal(health.data.reachable, false);
+    assert.match(health.data.error, /reach/i);
+    assert.equal(health.data.baseUrl, 'https://tamil-storage.tamilai.stream');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Own Storage dashboard reports provider, health, connection and counts with usage unavailable', async () => {
+  const { bucket, env, token } = await setup([]);
+  const mock = ownProviderMock({ trash: [{ object_id: 'trashed-1' }] });
+  try {
+    assert.equal((await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-dashboard-1234' }, token)).response.status, 200);
+
+    const songUpload = await uploadOwn(env, token, 'song');
+    assert.equal(songUpload.response.status, 200);
+    assert.equal(songUpload.data.category, 'song');
+    assert.equal(songUpload.data.uploadCategory, 'songs');
+    const fmUpload = await uploadOwn(env, token, 'fm', 'station.mp3');
+    assert.equal(fmUpload.response.status, 200);
+    assert.equal(fmUpload.data.uploadCategory, 'fm');
+    const thumbUpload = await uploadOwn(env, token, 'thumbnail', 'cover.jpg', 'image/jpeg');
+    assert.equal(thumbUpload.response.status, 200);
+    assert.equal(thumbUpload.data.uploadCategory, 'thumbnails');
+
+    const dash = await request(env, '/api/admin/own-storage/dashboard', 'GET', undefined, token);
+    assert.equal(dash.response.status, 200);
+    assert.equal(dash.data.provider, 'r2');
+    assert.equal(dash.data.baseUrl, 'https://tamil-storage.tamilai.stream');
+    assert.equal(dash.data.health.ok, true);
+    assert.equal(dash.data.health.status, 'online');
+    assert.equal(dash.data.connection.configured, true);
+    assert.equal(dash.data.connection.status, 'connected');
+    assert.equal(dash.data.connection.keySource, 'stored');
+    assert.equal(dash.data.connection.usable, true);
+    assert.equal(dash.data.connection.last4, '1234');
+    assert.ok(dash.data.connection.lastConnectedAt);
+    assert.deepEqual(dash.data.counts, { total: 3, songs: 1, fm: 1, thumbnails: 1, trash: 1 });
+    assert.equal(dash.data.trashError, '');
+    assert.equal(dash.data.usage, null);
+    assert.equal(dash.data.usageAvailable, false);
+    assert.equal(dash.data.countsSource, 'builder-ledger');
+
+    const anonymous = await request(env, '/api/admin/own-storage/dashboard', 'GET');
+    assert.equal(anonymous.response.status, 401);
+
+    const ledger = await readJson(bucket, 'builder-media-records.json');
+    assert.equal(ledger.records.length, 3);
+    assert.deepEqual(ledger.records.map(record => record.category).sort(), ['fm', 'song', 'thumbnail']);
+    assert.deepEqual(ledger.records.map(record => record.storage_provider), ['own', 'own', 'own']);
+    assert.equal(ledger.records.every(record => record.object_id && record.media_url && record.upload_status === 'complete'), true);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage upload falls back to the legacy category when the API rejects the new one', async () => {
+  const { env, token } = await setup([]);
+  const mock = ownProviderMock({ uploadStatus: category => (category === 'songs' ? 400 : 200) });
+  try {
+    assert.equal((await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-fallback-key' }, token)).response.status, 200);
+
+    const upload = await uploadOwn(env, token, 'song');
+    assert.equal(upload.response.status, 200);
+    assert.equal(upload.data.success, true);
+    assert.equal(upload.data.category, 'song');
+    assert.equal(upload.data.uploadCategory, 'audio');
+    assert.equal(upload.data.storageProvider, 'own');
+    assert.match(upload.data.url, /^https:\/\/tamil-storage\.tamilai\.stream\/api\/media\//);
+    assert.ok(mock.calls.some(call => call.method === 'POST' && call.path === '/api/upload/songs'));
+    assert.ok(mock.calls.some(call => call.method === 'POST' && call.path === '/api/upload/audio'));
+    assert.equal(mock.calls.findIndex(call => call.path === '/api/upload/songs') < mock.calls.findIndex(call => call.path === '/api/upload/audio'), true);
+    assert.ok(mock.calls.some(call => call.path.startsWith('/api/media/') && call.range === 'bytes=0-0'));
+
+    const rejected = await uploadOwn(env, token, 'nonsense-category');
+    assert.equal(rejected.response.status, 400);
+    assert.match(rejected.data.error, /song, FM or thumbnail/i);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage env config supplies the API key and overrides the base URL', async () => {
+  const { env, token } = await setup([]);
+  env.OWN_STORAGE_API_KEY = 'env-provisioned-key';
+  env.OWN_STORAGE_BASE_URL = 'https://custom-storage.example.com/';
+  const mock = ownProviderMock({ baseUrl: 'https://custom-storage.example.com' });
+  try {
+    const health = await request(env, '/api/admin/own-storage/health', 'GET', undefined, token);
+    assert.equal(health.response.status, 200);
+    assert.equal(health.data.baseUrl, 'https://custom-storage.example.com');
+    assert.equal(health.data.ok, true);
+
+    const dash = await request(env, '/api/admin/own-storage/dashboard', 'GET', undefined, token);
+    assert.equal(dash.data.connection.keySource, 'env');
+    assert.equal(dash.data.connection.usable, true);
+    assert.equal(dash.data.connection.configured, false);
+    assert.equal(dash.data.baseUrl, 'https://custom-storage.example.com');
+
+    const upload = await uploadOwn(env, token, 'song');
+    assert.equal(upload.response.status, 200);
+    assert.equal(upload.data.category, 'song');
+    assert.match(upload.data.url, /^https:\/\/custom-storage\.example\.com\/api\/media\//);
+    assert.equal(mock.calls.some(call => call.host === 'https://custom-storage.example.com' && call.path === '/api/upload/songs'), true);
+    assert.equal(mock.calls.every(call => call.host === 'https://custom-storage.example.com'), true);
+    assert.equal(mock.calls.find(call => call.path === '/api/upload/songs').apiKey, 'env-provisioned-key');
+
+    const status = await request(env, '/api/admin/own-storage/status', 'GET', undefined, token);
+    assert.equal(status.data.status, 'disconnected');
+    assert.equal(JSON.stringify(status.data).includes('env-provisioned-key'), false);
+  } finally {
+    mock.restore();
+    delete env.OWN_STORAGE_API_KEY;
+    delete env.OWN_STORAGE_BASE_URL;
+  }
+});
+
+test('Own Storage category env overrides win over the built-in candidate list', async () => {
+  const { env, token } = await setup([]);
+  env.OWN_STORAGE_CATEGORY_SONGS = 'tamil-songs';
+  const mock = ownProviderMock();
+  try {
+    assert.equal((await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-category-key' }, token)).response.status, 200);
+    const upload = await uploadOwn(env, token, 'song');
+    assert.equal(upload.response.status, 200);
+    assert.equal(upload.data.category, 'song');
+    assert.equal(upload.data.uploadCategory, 'tamil-songs');
+    assert.equal(mock.calls.some(call => call.method === 'POST' && call.path === '/api/upload/tamil-songs'), true);
+    assert.equal(mock.calls.some(call => call.path === '/api/upload/songs'), false);
+  } finally {
+    mock.restore();
+    delete env.OWN_STORAGE_CATEGORY_SONGS;
+  }
+});
+
+test('R2 uploads are recorded in the media ledger with the semantic category', async () => {
+  const { bucket, env, token } = await setup([]);
+  const form = new FormData();
+  form.append('folder', 'audio');
+  form.append('category', 'fm');
+  form.append('file', new Blob(['audio bytes'], { type: 'audio/mpeg' }), 'station.mp3');
+  const response = await worker.fetch(new Request('https://test.local/api/upload', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: form,
+  }), env);
+  const data = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(data.success, true);
+  assert.match(data.url, /^\/api\/media\/audio\//);
+  assert.ok(await bucket.head(data.key));
+
+  const ledger = await readJson(bucket, 'builder-media-records.json');
+  assert.equal(ledger.records.length, 1);
+  assert.equal(ledger.records[0].storage_provider, 'r2');
+  assert.equal(ledger.records[0].category, 'fm');
+  assert.equal(ledger.records[0].object_id, data.key);
+  assert.equal(ledger.records[0].media_url, data.url);
+  assert.equal(ledger.records[0].upload_status, 'complete');
+  assert.equal(ledger.records[0].file_size, 11);
+});

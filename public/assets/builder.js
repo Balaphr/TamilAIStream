@@ -272,19 +272,53 @@ $('#item-form').addEventListener('submit',async e=>{
  if(ok){$('#item-dialog').close();renderOverview();renderLibrary()}
  else error(err,'Could not save. Check the URL format and try again.');
 });
+function uploadCategoryFor(kind){
+ if(kind!=='audio')return 'thumbnail';
+ const type=document.getElementById('item-type');
+ return type&&type.value==='song'?'song':'fm';
+}
+function showUploadProgress(label){
+ const box=document.getElementById('upload-progress'),text=document.getElementById('upload-progress-label'),bar=document.getElementById('upload-progress-bar');
+ if(!box)return;
+ box.hidden=false;if(text)text.textContent=label;if(bar)bar.value=0;
+}
+function setUploadProgress(pct){
+ const bar=document.getElementById('upload-progress-bar');if(bar)bar.value=Math.max(0,Math.min(100,pct));
+}
+function hideUploadProgress(){
+ const box=document.getElementById('upload-progress');if(box)box.hidden=true;
+}
+function uploadWithProgress(path,formData,onProgress){
+ return new Promise((resolve,reject)=>{
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',path);
+  if(csrf)xhr.setRequestHeader('Authorization',`Bearer ${csrf}`);
+  xhr.upload.onprogress=e=>{if(e.lengthComputable&&onProgress)onProgress(Math.min(99,Math.round(e.loaded/e.total*100)))};
+  xhr.onload=()=>{
+   let data={};try{data=JSON.parse(xhr.responseText)}catch{}
+   if(xhr.status>=200&&xhr.status<300){if(onProgress)onProgress(100);resolve(data);return}
+   const err=new Error(data.error||`Request failed (${xhr.status})`);err.status=xhr.status;err.data=data;reject(err);
+  };
+  xhr.onerror=()=>reject(new Error('The upload could not reach the server. Check your connection and try again.'));
+  xhr.onabort=()=>reject(new Error('The upload was cancelled.'));
+  xhr.send(formData);
+ });
+}
 async function uploadFile(file,kind,provider=defaultStorageProvider){
  if(!file||file.size===0)throw new Error('No file selected or the file is empty.');
  const limit=kind==='audio'?50*1024*1024:8*1024*1024;
  if(file.size>limit)throw new Error(kind==='audio'?'Audio files must be 50 MB or smaller.':'Images must be 8 MB or smaller.');
+ const category=uploadCategoryFor(kind);
  if(provider==='own'){
-  const body=new FormData();body.append('category',kind==='audio'?'audio':'images');body.append('file',file);
-  notify('Uploading to Own Storage…');return api('/api/admin/own-storage/upload',{method:'POST',body});
+  const body=new FormData();body.append('category',category);body.append('file',file);
+  return uploadWithProgress('/api/admin/own-storage/upload',body,setUploadProgress);
  }
  if(provider!=='r2')throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');
- const body=new FormData();body.append('folder',kind==='audio'?'audio':'albums');body.append('file',file);notify('Uploading to Cloudflare R2…');return api('/api/upload',{method:'POST',body});
+ const body=new FormData();body.append('folder',kind==='audio'?'audio':'albums');body.append('category',category);body.append('file',file);
+ return uploadWithProgress('/api/upload',body,setUploadProgress);
 }
-$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');const out=await uploadFile(e.target.files[0],'audio',provider);itemAudioUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{e.target.value=''}});
-$('#item-cover-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');const out=await uploadFile(e.target.files[0],'image',provider);itemCoverUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-cover').value=out.url;$('#item-cover-preview').dataset.failed='';$('#item-cover-preview').src=out.url;notify('Image uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{e.target.value=''}});
+$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading audio…');const out=await uploadFile(e.target.files[0],'audio',provider);itemAudioUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
+$('#item-cover-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading thumbnail…');const out=await uploadFile(e.target.files[0],'image',provider);itemCoverUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-cover').value=out.url;$('#item-cover-preview').dataset.failed='';$('#item-cover-preview').src=out.url;notify('Thumbnail uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
 $('#export-draft').addEventListener('click',()=>{const blob=new Blob([JSON.stringify(draft,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='tamilai-draft-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);notify('Draft exported. Back up uploaded files separately.')});
 $('#import-draft').addEventListener('change',async e=>{
  const file=e.target.files[0];if(!file)return;
@@ -1245,6 +1279,31 @@ async function renderTeamSection(force){
     <div class="design-panel"><div class="panel-top"><div><h2>Roles &amp; permissions</h2><p>Super admin has everything with no restriction. Admin adds the studio. Managers are website-only. Every checkbox in the editor overrides the role default.</p></div><span class="panel-icon">◉</span></div>
       <div class="role-grid">${roleCards}</div></div>`;
 }
+async function renderStorageDashboard(){
+ const host=document.getElementById('storage-dashboard');if(!host)return;
+ try{
+  const d=await api('/api/admin/own-storage/dashboard');
+  const counts=d.counts||{},health=d.health||{},conn=d.connection||{};
+  const provider=d.provider==='own'?'Own Storage':'Cloudflare R2';
+  const healthValue=health.ok?'Online':health.reachable?(health.status?String(health.status).replace(/^./,c=>c.toUpperCase()):'Degraded'):'Unreachable';
+  const healthNote=health.ok?String(health.storage||'storage connected'):(health.error||'health check did not pass');
+  const stat=(label,value,note)=>`<div class="stat"><div class="stat-top"><span>${esc(label)}</span></div><strong>${esc(value)}</strong><small>${esc(note||'')}</small></div>`;
+  host.innerHTML=[
+   stat('Active storage provider',provider,'default for new uploads'),
+   stat('API connection',conn.status==='connected'?'Connected':conn.usable?'Ready':'No API key',conn.keySource==='env'?'Key supplied by the Worker environment':conn.keySource==='stored'?'Key stored encrypted':(conn.error||'Add an Own Storage API key')),
+   stat('Storage health',healthValue,healthNote),
+   stat('Storage API URL',d.baseUrl||'—','Own Storage base URL'),
+   stat('Last successful connection',conn.lastConnectedAt?new Date(conn.lastConnectedAt).toLocaleString():'Never','when the API key last verified'),
+   stat('Total uploaded files',String(counts.total??0),'recorded by this Builder'),
+   stat('Songs',String(counts.songs??0),'audio uploads'),
+   stat('FM audio',String(counts.fm??0),'radio uploads'),
+   stat('Thumbnail',String(counts.thumbnails??0),'image uploads'),
+   stat('Trash',String(counts.trash??0),'files in provider Trash'),
+   stat('Used space','Unavailable','no capacity endpoint'),
+   stat('Available space','Unavailable','no capacity endpoint'),
+  ].join('');
+ }catch(err){host.innerHTML=`<p class="form-error" role="alert">${esc(err.message)}</p>`}
+}
 function renderStudioSettings(){
   const host=document.getElementById('preferences-content');if(!host)return;
   host.innerHTML='<p class="empty-note">Loading settings…</p>';
@@ -1320,8 +1379,11 @@ function renderStudioSettings(){
        <button type="button" class="button button-outline" id="pref-save-draft">Save to draft</button>
        <button type="submit" class="button button-primary" id="pref-save">Save &amp; apply now</button>
      </div>
-     </form>
-     <div class="design-panel"><div class="panel-top"><div><h2>Storage</h2><p>Choose the default for Builder image uploads and connect Own Storage independently from Cloudflare R2.</p></div><span class="panel-icon">🔒</span></div>
+      </form>
+      <div class="design-panel"><div class="panel-top"><div><h2>Storage dashboard</h2><p>Live status reported by the selected storage provider. Capacity stays unavailable until the Own Storage API exposes a genuine capacity endpoint.</p></div><span class="panel-icon">▤</span></div>
+        <div class="stats-grid" id="storage-dashboard"><p class="empty-note">Loading storage status…</p></div>
+      </div>
+      <div class="design-panel"><div class="panel-top"><div><h2>Storage</h2><p>Choose the default for Builder image uploads and connect Own Storage independently from Cloudflare R2.</p></div><span class="panel-icon">🔒</span></div>
        <div class="form-grid">
          <label class="field">Default storage for website image uploads<select id="storage-default-provider"><option value="r2" ${ownStorage.defaultProvider!=='own'?'selected':''}>Cloudflare R2</option><option value="own" ${ownStorage.defaultProvider==='own'?'selected':''}>Own Storage</option></select><small>Song and station uploads also have a per-item storage choice. Existing media is never moved when this changes.</small></label>
          <div class="field"><span>Own Storage connection</span><p><span id="own-storage-status" class="pill ${ownStorage.status==='connected'?'coral':ownStorage.status==='error'?'danger':'muted'}">${ownStorage.status==='connected'?'Connected':ownStorage.status==='error'?'Error':'Disconnected'}</span>${ownStorage.last4?` <small>Key ending ${esc(ownStorage.last4)}</small>`:''}</p></div>
@@ -1337,6 +1399,7 @@ function renderStudioSettings(){
       const msg=document.getElementById('own-storage-message');
       if(msg){msg.className='form-error full';error(msg,ownStorage.error||'Own Storage status could not be checked.')}
     }
+    renderStorageDashboard();
     const collect=()=>{
       const out={accessMode:document.getElementById('pref-accessMode').value,otpMode:document.getElementById('pref-otpMode').value};
       for(const key of ['brandName','brandTagline','contactEmail','supportPhone','payCurrency','upiId','upiName','maintenanceText','registrationsClosedText','celebrateMessage']){

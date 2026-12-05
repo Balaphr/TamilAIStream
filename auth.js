@@ -208,6 +208,11 @@ window.Auth = (function () {
             var s = JSON.parse(lsGet(K.ADMIN) || 'null');
             if (s && s.verified && s.token && s.expiry && s.expiry > now()) return true;
         } catch (e) { /* ignore */ }
+        // Also recognize admin via the main website session user data
+        try {
+            var user = getStoredUser();
+            if (user && (user.isAdmin === true || user.role === 'admin')) return true;
+        } catch (e) { /* ignore */ }
         return false;
     }
 
@@ -332,6 +337,34 @@ window.Auth = (function () {
     function requireAdmin() {
         var page = currentPageName();
         if (page === 'admin-login.html' || page === 'login.html') return false;
+
+        // Admin with a valid admin session gets access — even if the main
+        // website session is missing or expired. Re-create the main session
+        // from adminSession data so the rest of the site sees the admin too.
+        if (isAdmin()) {
+            if (!isAuthenticated()) {
+                try {
+                    var s = JSON.parse(lsGet(K.ADMIN) || 'null');
+                    if (s) {
+                        lsSet(K.LOGGED_IN, 'true');
+                        lsSet(K.USER, JSON.stringify({
+                            uid: s.uid || 'admin-verified',
+                            email: s.email || s.username || 'admin@tamilaistream.com',
+                            name: s.displayName || s.name || 'Admin',
+                            photoURL: s.photoURL || '',
+                            role: s.role || 'admin',
+                            isAdmin: true,
+                            token: s.token || '',
+                            loginTime: s.loginTime || now(),
+                            expiry: s.expiry || now() + SESSION_DURATION,
+                            isGuest: false
+                        }));
+                        storeToken(s.token || '', true);
+                    }
+                } catch (e) { /* ignore */ }
+            }
+            return true;
+        }
 
         if (!isAuthenticated()) {
             clearAll();

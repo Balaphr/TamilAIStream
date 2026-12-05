@@ -573,6 +573,7 @@ async function saveAttachedBuilderTrash(env, trash) {
 
 const OWN_STORAGE_API_BASE = 'https://tamil-storage.tamilai.stream';
 const OWN_STORAGE_CONFIG_KEY = 'builder-own-storage.json';
+const MEDIA_RECORDS_KEY = 'builder-media-records.json';
 
 async function readOwnStorageConfig(env) {
   if (!env.MEDIA_BUCKET) throw new Error('R2 is not configured for secure Builder settings.');
@@ -590,6 +591,117 @@ async function saveOwnStorageConfig(env, config) {
     httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache, no-store' },
   });
 }
+
+function ownStorageBaseUrl(env) {
+  const raw = typeof env?.OWN_STORAGE_BASE_URL === 'string' ? env.OWN_STORAGE_BASE_URL.trim() : '';
+  if (!raw) return OWN_STORAGE_API_BASE;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return OWN_STORAGE_API_BASE;
+    parsed.hash = '';
+    parsed.search = '';
+    return parsed.href.replace(/\/+$/, '');
+  } catch {
+    return OWN_STORAGE_API_BASE;
+  }
+}
+
+async function resolveOwnStorageApiKey(env) {
+  const config = await readOwnStorageConfig(env);
+  let decryptError = null;
+  if (config.credential) {
+    try {
+      return { key: await decryptOwnStorageCredential(env, config.credential), source: 'stored', config };
+    } catch (error) {
+      // A stored key that can no longer be decrypted must not block an env-provisioned key.
+      decryptError = error;
+    }
+  }
+  const fromEnv = typeof env?.OWN_STORAGE_API_KEY === 'string' ? env.OWN_STORAGE_API_KEY.trim() : '';
+  if (fromEnv) return { key: fromEnv, source: 'env', config };
+  if (decryptError) throw decryptError;
+  return { key: '', source: 'none', config };
+}
+
+const OWN_STORAGE_UPLOAD_KINDS = {
+  song: { candidates: ['songs', 'audio'], audio: true },
+  fm: { candidates: ['fm', 'audio'], audio: true },
+  thumbnail: { candidates: ['thumbnails', 'images'], audio: false },
+};
+
+const OWN_STORAGE_CATEGORY_ENV_KEYS = {
+  song: 'OWN_STORAGE_CATEGORY_SONGS',
+  fm: 'OWN_STORAGE_CATEGORY_FM',
+  thumbnail: 'OWN_STORAGE_CATEGORY_THUMBNAILS',
+};
+
+function resolveOwnStorageUploadKind(requested, env) {
+  const raw = String(requested ?? '').trim().toLowerCase();
+  const kind = raw === 'fm'
+    ? 'fm'
+    : (raw === 'song' || raw === 'songs')
+      ? 'song'
+      : (raw === 'thumbnail' || raw === 'thumbnails' || raw === 'image' || raw === 'images')
+        ? 'thumbnail'
+        : raw === 'audio'
+          ? 'song'
+          : '';
+  if (!kind) return null;
+  const spec = OWN_STORAGE_UPLOAD_KINDS[kind];
+  const override = typeof env?.[OWN_STORAGE_CATEGORY_ENV_KEYS[kind]] === 'string'
+    ? env[OWN_STORAGE_CATEGORY_ENV_KEYS[kind]].trim()
+    : '';
+  const candidates = override
+    ? [override, ...spec.candidates.filter(candidate => candidate !== override)]
+    : [...spec.candidates];
+  return { kind, candidates, audio: spec.audio };
+}
+
+async function readMediaRecords(env) {
+  if (!env.MEDIA_BUCKET) return { version: 1, records: [] };
+  const stored = await env.MEDIA_BUCKET.get(MEDIA_RECORDS_KEY);
+  if (!stored) return { version: 1, records: [] };
+  try {
+    const parsed = JSON.parse(await stored.text());
+    if (!parsed || !Array.isArray(parsed.records)) return { version: 1, records: [] };
+    return { version: 1, records: parsed.records };
+  } catch {
+    return { version: 1, records: [] };
+  }
+}
+
+async function appendMediaRecord(env, record) {
+  if (!env.MEDIA_BUCKET || !record) return;
+  try {
+    const state = await readMediaRecords(env);
+    const index = state.records.findIndex(entry => entry.object_id && entry.object_id === record.object_id
+      && entry.storage_provider === record.storage_provider);
+    if (index >= 0) state.records[index] = { ...state.records[index], ...record };
+    else state.records.push(record);
+    if (state.records.length > 5000) state.records = state.records.slice(-5000);
+    await env.MEDIA_BUCKET.put(MEDIA_RECORDS_KEY, JSON.stringify(state), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache, no-store' },
+    });
+  } catch {
+    // A ledger failure must never fail an upload that the storage API already accepted.
+  }
+}
+
+function buildMediaRecord({ id, filename, category, provider, objectId, url, contentType, size, status }) {
+  return {
+    id: String(id || ''),
+    filename: String(filename || ''),
+    category: String(category || ''),
+    storage_provider: String(provider || ''),
+    object_id: String(objectId || ''),
+    media_url: String(url || ''),
+    file_type: String(contentType || ''),
+    file_size: Number(size) || 0,
+    upload_status: String(status || 'complete'),
+    created_at: new Date().toISOString(),
+  };
+}
+
 
 function ownStorageEncryptionKey(env) {
   const secret = typeof env?.ADMIN_HMAC_SECRET === 'string' ? env.ADMIN_HMAC_SECRET.trim() : '';
@@ -660,10 +772,10 @@ async function decryptOwnStorageCredential(env, credential) {
   }
 }
 
-async function ownStorageRequest(apiKey, path, init = {}) {
+async function ownStorageRequest(apiKey, path, init = {}, env) {
   const headers = new Headers(init.headers || {});
   headers.set('x-api-key', apiKey);
-  return fetch(`${OWN_STORAGE_API_BASE}${path}`, { ...init, headers, redirect: 'manual' });
+  return fetch(`${ownStorageBaseUrl(env)}${path}`, { ...init, headers, redirect: 'manual' });
 }
 
 function ownStorageHttpError(response, action) {
@@ -724,7 +836,7 @@ async function handleOwnStorageConnect(request, env) {
 
     let response;
     try {
-      response = await ownStorageRequest(apiKey, '/api/verify', { method: 'POST' });
+      response = await ownStorageRequest(apiKey, '/api/verify', { method: 'POST' }, env);
     } catch {
       return json({ status: 'error', error: 'Could not reach Own Storage to verify the API key.' }, 502);
     }
@@ -771,11 +883,117 @@ async function handleOwnStorageDisconnect(env) {
   }
 }
 
-function ownStorageObjectIdFromUrl(value) {
+async function checkOwnStorageHealth(env) {
+  const baseUrl = ownStorageBaseUrl(env);
+  const checkedAt = new Date().toISOString();
+  let response;
+  try {
+    response = await fetch(`${baseUrl}/api/health`, { method: 'GET', redirect: 'manual' });
+  } catch {
+    return { ok: false, reachable: false, status: '', storage: '', baseUrl, checkedAt, error: 'Could not reach Own Storage.' };
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  const status = data && typeof data.status === 'string' ? data.status : '';
+  const storage = data && typeof data.storage === 'string' ? data.storage : '';
+  const ok = Boolean(response.ok && status === 'online');
+  if (ok) return { ok: true, reachable: true, status, storage, baseUrl, checkedAt };
+  return {
+    ok: false,
+    reachable: true,
+    status,
+    storage,
+    baseUrl,
+    checkedAt,
+    error: response.ok ? 'Own Storage returned an unexpected health response.' : `Own Storage health check failed (HTTP ${response.status}).`,
+  };
+}
+
+async function handleOwnStorageHealth(env) {
+  return json(await checkOwnStorageHealth(env));
+}
+
+async function handleOwnStorageDashboard(env) {
+  const baseUrl = ownStorageBaseUrl(env);
+  const connection = {
+    configured: false,
+    status: 'disconnected',
+    usable: false,
+    last4: '',
+    verifiedAt: null,
+    lastConnectedAt: null,
+    defaultProvider: 'r2',
+    keySource: 'none',
+  };
+  try {
+    const config = await readOwnStorageConfig(env);
+    connection.configured = Boolean(config.credential);
+    connection.status = config.credential ? 'connected' : 'disconnected';
+    connection.last4 = config.credential?.last4 || '';
+    connection.verifiedAt = config.credential?.verifiedAt || null;
+    connection.lastConnectedAt = config.credential?.verifiedAt || null;
+    connection.defaultProvider = config.defaultProvider || 'r2';
+  } catch (error) {
+    connection.error = error.message;
+  }
+  try {
+    const resolved = await resolveOwnStorageApiKey(env);
+    connection.keySource = resolved.source;
+    connection.usable = Boolean(resolved.key);
+  } catch (error) {
+    connection.keySource = 'none';
+    connection.usable = false;
+    connection.error = error.message;
+  }
+
+  const health = await checkOwnStorageHealth(env);
+
+  let trashCount = 0;
+  let trashError = '';
+  if (connection.configured) {
+    try {
+      const { items } = await fetchOwnStorageTrashItems(env);
+      trashCount = Array.isArray(items) ? items.length : 0;
+    } catch (error) {
+      trashError = error.message;
+    }
+  }
+
+  const ledger = await readMediaRecords(env);
+  const records = Array.isArray(ledger.records) ? ledger.records : [];
+  const countOf = (...categories) => records.filter(record => categories.includes(record.category)).length;
+
+  return json({
+    provider: connection.defaultProvider,
+    baseUrl,
+    connection,
+    health,
+    lastConnectedAt: connection.lastConnectedAt,
+    counts: {
+      total: records.length,
+      songs: countOf('song', 'audio'),
+      fm: countOf('fm'),
+      thumbnails: countOf('thumbnail', 'images'),
+      trash: trashCount,
+    },
+    trashError,
+    // The Own Storage API documents no capacity endpoint, so these stay unavailable.
+    usage: null,
+    usageAvailable: false,
+    countsSource: 'builder-ledger',
+  });
+}
+
+function ownStorageObjectIdFromUrl(value, env) {
+  const base = ownStorageBaseUrl(env);
   if (typeof value !== 'string' || !value) return '';
   try {
     const url = new URL(value);
-    if (url.origin !== OWN_STORAGE_API_BASE) return '';
+    if (url.origin !== base && url.origin !== OWN_STORAGE_API_BASE) return '';
     const prefix = '/api/media/';
     if (!url.pathname.startsWith(prefix)) return '';
     return decodeURIComponent(url.pathname.slice(prefix.length).replace(/\/+$/, ''));
@@ -799,17 +1017,18 @@ function findOwnStorageValue(value, names, depth = 0) {
   return '';
 }
 
-function normalizeOwnStorageUpload(data) {
+function normalizeOwnStorageUpload(data, env) {
+  const baseUrl = ownStorageBaseUrl(env);
   const objectId = findOwnStorageValue(data, ['object_id', 'objectId', 'file_id', 'fileId', 'id']);
   const suppliedUrl = findOwnStorageValue(data, ['url', 'media_url', 'mediaUrl', 'public_url', 'publicUrl', 'stream_url', 'streamUrl']);
   let url = '';
   let urlObjectId = '';
   if (suppliedUrl) {
     try {
-      const parsed = new URL(suppliedUrl, OWN_STORAGE_API_BASE);
-      if (parsed.protocol === 'https:' && parsed.origin === OWN_STORAGE_API_BASE &&
+      const parsed = new URL(suppliedUrl, baseUrl);
+      if (parsed.protocol === 'https:' && parsed.origin === baseUrl &&
           !parsed.username && !parsed.password && !parsed.hash) {
-        urlObjectId = ownStorageObjectIdFromUrl(parsed.href);
+        urlObjectId = ownStorageObjectIdFromUrl(parsed.href, env);
         if (urlObjectId) url = parsed.href;
       }
     } catch {
@@ -826,7 +1045,7 @@ function normalizeOwnStorageUpload(data) {
   if (resolvedId.length > 1024 || /[\u0000-\u001f\u007f]/.test(resolvedId)) {
     throw new Error('Own Storage returned an invalid object ID.');
   }
-  if (!url) url = `${OWN_STORAGE_API_BASE}/api/media/${encodeURIComponent(resolvedId)}`;
+  if (!url) url = `${baseUrl}/api/media/${encodeURIComponent(resolvedId)}`;
   return { objectId: resolvedId, url };
 }
 
@@ -836,24 +1055,38 @@ async function handleOwnStorageUpload(request, env) {
     if (!contentType.includes('multipart/form-data')) return json({ error: 'Expected multipart/form-data.' }, 400);
     const formData = await request.formData();
     const file = formData.get('file');
-    const category = String(formData.get('category') || '');
     if (!file || typeof file.stream !== 'function' || file.size === 0) return json({ error: 'Choose a non-empty file to upload.' }, 400);
-    if (!['audio', 'images'].includes(category)) return json({ error: 'Choose an audio or image upload category.' }, 400);
-    const limit = category === 'audio' ? 50 * 1024 * 1024 : 8 * 1024 * 1024;
-    if (file.size > limit) return json({ error: category === 'audio' ? 'Audio files must be 50 MB or smaller.' : 'Images must be 8 MB or smaller.' }, 400);
-    const config = await readOwnStorageConfig(env);
-    const apiKey = await decryptOwnStorageCredential(env, config.credential);
-    const upload = new FormData();
-    upload.append('file', file, file.name || 'upload');
-    let response;
-    try {
-      response = await ownStorageRequest(apiKey, `/api/upload/${encodeURIComponent(category)}`, {
-        method: 'POST',
-        body: upload,
-      });
-    } catch {
-      return json({ error: 'Could not reach Own Storage to upload the file.' }, 502);
+    const kind = resolveOwnStorageUploadKind(formData.get('category'), env);
+    if (!kind) return json({ error: 'Choose a song, FM or thumbnail upload category.' }, 400);
+    const limit = kind.audio ? 50 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (file.size > limit) return json({ error: kind.audio ? 'Audio files must be 50 MB or smaller.' : 'Images must be 8 MB or smaller.' }, 400);
+    const resolved = await resolveOwnStorageApiKey(env);
+    if (!resolved.key) return json({ error: 'Own Storage is not connected.' }, 400);
+    const apiKey = resolved.key;
+
+    let response = null;
+    let usedCategory = '';
+    let lastFailure = null;
+    for (const candidate of kind.candidates) {
+      const upload = new FormData();
+      upload.append('file', file, file.name || 'upload');
+      let attempt;
+      try {
+        attempt = await ownStorageRequest(apiKey, `/api/upload/${encodeURIComponent(candidate)}`, {
+          method: 'POST',
+          body: upload,
+        }, env);
+      } catch {
+        return json({ error: 'Could not reach Own Storage to upload the file.' }, 502);
+      }
+      usedCategory = candidate;
+      if (attempt.ok) { response = attempt; break; }
+      lastFailure = attempt;
+      // A rejected category is retried against the legacy value; auth and server errors are not.
+      if (![400, 404, 422].includes(attempt.status)) { response = attempt; break; }
     }
+    if (!response) response = lastFailure;
+    if (!response) return json({ error: 'Own Storage did not accept the upload.' }, 502);
     if (!response.ok) {
       const failure = ownStorageHttpError(response, 'upload');
       return json({ error: failure.message }, 502);
@@ -864,7 +1097,7 @@ async function handleOwnStorageUpload(request, env) {
     } catch {
       return json({ error: 'Own Storage returned an unreadable upload response; no file URL was saved.' }, 502);
     }
-    const media = normalizeOwnStorageUpload(data);
+    const media = normalizeOwnStorageUpload(data, env);
     let playbackResponse;
     try {
       playbackResponse = await fetch(media.url, { headers: { Range: 'bytes=0-0' } });
@@ -886,12 +1119,26 @@ async function handleOwnStorageUpload(request, env) {
           : 'The file uploaded but its public playback URL failed verification. Check Own Storage before retrying.',
       }, 502);
     }
+    const record = buildMediaRecord({
+      id: crypto.randomUUID(),
+      filename: file.name || 'upload',
+      category: kind.kind,
+      provider: 'own',
+      objectId: media.objectId,
+      url: media.url,
+      contentType: file.type || 'application/octet-stream',
+      size: file.size,
+      status: 'complete',
+    });
+    record.upload_category = usedCategory;
+    await appendMediaRecord(env, record);
     return json({
       success: true,
       storageProvider: 'own',
       url: media.url,
       objectId: media.objectId,
-      category,
+      category: kind.kind,
+      uploadCategory: usedCategory,
       contentType: file.type || 'application/octet-stream',
       size: file.size,
     });
@@ -901,11 +1148,12 @@ async function handleOwnStorageUpload(request, env) {
 }
 
 async function callOwnStorageAction(env, path, method) {
-  const config = await readOwnStorageConfig(env);
-  const apiKey = await decryptOwnStorageCredential(env, config.credential);
+  const resolved = await resolveOwnStorageApiKey(env);
+  if (!resolved.key) throw new Error('Own Storage is not connected.');
+  const apiKey = resolved.key;
   let response;
   try {
-    response = await ownStorageRequest(apiKey, path, { method });
+    response = await ownStorageRequest(apiKey, path, { method }, env);
   } catch {
     throw new Error('Could not reach Own Storage. The Builder item was not changed.');
   }
@@ -931,10 +1179,10 @@ function normalizeOwnStorageTrashItems(data) {
   return items;
 }
 
-async function isOwnStorageMediaAvailable(objectId) {
+async function isOwnStorageMediaAvailable(objectId, env) {
   let response;
   try {
-    response = await fetch(`${OWN_STORAGE_API_BASE}/api/media/${encodeURIComponent(objectId)}`, {
+    response = await fetch(`${ownStorageBaseUrl(env)}/api/media/${encodeURIComponent(objectId)}`, {
       headers: { Range: 'bytes=0-0' },
     });
   } catch {
@@ -945,11 +1193,12 @@ async function isOwnStorageMediaAvailable(objectId) {
 }
 
 async function fetchOwnStorageTrashItems(env) {
-  const config = await readOwnStorageConfig(env);
-  const apiKey = await decryptOwnStorageCredential(env, config.credential);
+  const resolved = await resolveOwnStorageApiKey(env);
+  if (!resolved.key) throw new Error('Own Storage is not connected.');
+  const apiKey = resolved.key;
   let upstream;
   try {
-    upstream = await ownStorageRequest(apiKey, '/api/trash', { method: 'GET' });
+    upstream = await ownStorageRequest(apiKey, '/api/trash', { method: 'GET' }, env);
   } catch {
     throw new Error('Could not reach Own Storage to read Trash.');
   }
@@ -1072,7 +1321,7 @@ async function handleOwnStorageTrash(request, env) {
     const { apiKey, items } = await fetchOwnStorageTrashItems(env);
     const sync = await reconcileOwnStorageTrashItems(env, items);
     if (request.method === 'DELETE') {
-      const upstream = await ownStorageRequest(apiKey, '/api/trash', { method: 'DELETE' });
+      const upstream = await ownStorageRequest(apiKey, '/api/trash', { method: 'DELETE' }, env);
       if (!upstream.ok) throw ownStorageHttpError(upstream, 'empty Trash');
       const trash = await readAttachedBuilderTrash(env);
       const trashedObjectIds = new Set(items.map(item => item.objectId));
@@ -1778,7 +2027,7 @@ async function handleAttachedBuilderTrashRestore(request, env) {
       const { items } = await fetchOwnStorageTrashItems(env);
       providerTrashIds = new Set(items.map(file => file.objectId));
       for (const [objectId] of ownFiles) {
-        if (!providerTrashIds.has(objectId) && !(await isOwnStorageMediaAvailable(objectId))) {
+        if (!providerTrashIds.has(objectId) && !(await isOwnStorageMediaAvailable(objectId, env))) {
           return json({ error: 'Cannot restore because an Own Storage file is missing from both active storage and provider Trash.', objectId }, 409);
         }
       }
@@ -2299,6 +2548,12 @@ export default {
         if (url.pathname === '/api/admin/own-storage/status' && request.method === 'GET') {
           return handleOwnStorageStatus(env);
         }
+        if (url.pathname === '/api/admin/own-storage/health' && request.method === 'GET') {
+          return handleOwnStorageHealth(env);
+        }
+        if (url.pathname === '/api/admin/own-storage/dashboard' && request.method === 'GET') {
+          return handleOwnStorageDashboard(env);
+        }
         if (url.pathname === '/api/admin/own-storage/connect' && request.method === 'POST') {
           return handleOwnStorageConnect(request, env);
         }
@@ -2729,6 +2984,7 @@ async function handleUpload(request, env, url) {
     const formData = await request.formData();
     const file = formData.get('file');
     const folder = formData.get('folder') || 'general';
+    const requestedCategory = String(formData.get('category') || '');
 
     if (!file || file.size === 0) {
       return json({ error: 'No file provided' }, 400);
@@ -2744,6 +3000,19 @@ async function handleUpload(request, env, url) {
     });
 
     const publicUrl = `/api/media/${key}`;
+    const semanticCategory = resolveOwnStorageUploadKind(requestedCategory, env)?.kind
+      || (folder === 'albums' ? 'thumbnail' : folder === 'audio' ? 'song' : folder);
+    await appendMediaRecord(env, buildMediaRecord({
+      id: crypto.randomUUID(),
+      filename: file.name || 'upload',
+      category: semanticCategory,
+      provider: 'r2',
+      objectId: key,
+      url: publicUrl,
+      contentType: mime,
+      size: file.size,
+      status: 'complete',
+    }));
 
     return json({
       success: true,

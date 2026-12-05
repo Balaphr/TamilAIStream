@@ -3194,8 +3194,23 @@ function checkAuth() {
     const page = window.location.pathname.split('/').pop() || 'index.html';
     const protectedPages = ['admin.html', 'admin-login.html', 'builder.html', 'admin-upload.html'];
     if (protectedPages.includes(page) && !Auth.isAuthenticated()) {
-        Auth.requireAuth();
-        return false;
+        // Allow access if the user has a valid admin session (adminSession)
+        // even without a full main website session.
+        var isAdminSession = false;
+        try {
+            var adminSessionRaw = localStorage.getItem('adminSession');
+            if (adminSessionRaw) {
+                var adminSessionData = JSON.parse(adminSessionRaw);
+                if (adminSessionData && adminSessionData.verified && adminSessionData.token &&
+                    adminSessionData.expiry && adminSessionData.expiry > Date.now()) {
+                    isAdminSession = true;
+                }
+            }
+        } catch (e) { /* ignore */ }
+        if (!isAdminSession) {
+            Auth.requireAuth();
+            return false;
+        }
     }
     if (Auth.isAuthenticated()) {
         const user = Auth.currentUser();
@@ -3286,7 +3301,6 @@ function checkAdminAndShowBuilder() {
     const builderNavLink = document.getElementById('builderNavLink');
     const premiumNavBuilder = document.getElementById('premiumNavBuilder');
     const premiumMobileNavBuilder = document.getElementById('premiumMobileNavBuilder');
-    let isAdmin = false;
     
     // Default: hide builder everywhere
     if (builderNavLink) builderNavLink.style.display = 'none';
@@ -3297,14 +3311,23 @@ function checkAdminAndShowBuilder() {
     const isGuest = localStorage.getItem('tamilAIStream_guest');
     if (isGuest === 'true') return;
     
-    // Hardened admin check: requires verified session with valid token + not expired
-    const adminSession = localStorage.getItem('adminSession');
-    if (adminSession) {
+    // Hardened admin check via centralized Auth module
+    let isAdmin = false;
+    try {
+        if (typeof Auth !== 'undefined' && typeof Auth.isAdmin === 'function') {
+            isAdmin = Auth.isAdmin();
+        }
+    } catch (e) { /* Invalid session, continue checking */ }
+    if (!isAdmin) {
+        // Fallback: direct adminSession inspection
         try {
-            const sessionData = JSON.parse(adminSession);
-            if (sessionData.verified && sessionData.token && sessionData.email &&
-                sessionData.expiry && sessionData.expiry > Date.now()) {
-                isAdmin = true;
+            const adminSession = localStorage.getItem('adminSession');
+            if (adminSession) {
+                const sessionData = JSON.parse(adminSession);
+                if (sessionData.verified && sessionData.token && sessionData.email &&
+                    sessionData.expiry && sessionData.expiry > Date.now()) {
+                    isAdmin = true;
+                }
             }
         } catch (e) { /* Invalid session, continue checking */ }
     }

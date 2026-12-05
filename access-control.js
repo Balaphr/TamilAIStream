@@ -170,9 +170,29 @@ window.AccessControl = (function () {
         _lsSetScoped(K.SUBSCRIPTION_STATUS, 'cancelled');
     }
 
+    // ─── Admin Check ───
+    // Admin bypasses ALL subscription/trial/guest restrictions and gets
+    // full, unlimited access to every feature without payment checks.
+    function isAdmin() {
+        try {
+            if (window.Auth && typeof Auth.isAdmin === 'function') {
+                if (Auth.isAdmin()) return true;
+            }
+        } catch (e) { /* ignore */ }
+        // Fallback: direct adminSession inspection (verified + token + not expired)
+        try {
+            var s = JSON.parse(lsGet('adminSession') || 'null');
+            if (s && s.verified && s.token && s.expiry && s.expiry > Date.now()) return true;
+        } catch (e) { /* ignore */ }
+        return false;
+    }
+
     // ─── Core Access Check ───
     // Returns: 'granted' | 'login_required' | 'trial_expired' | 'guest_limit'
     function checkAccess() {
+        // Admin: full, unlimited access — bypass all subscription/trial/guest checks
+        if (isAdmin()) return 'granted';
+
         if (!isLoggedIn()) {
             return 'guest_limit';
         }
@@ -357,6 +377,9 @@ window.AccessControl = (function () {
      * For logged-in users with expired trial: shows upgrade popup.
      */
     function guardPlayback(audioElement) {
+        // Admin: full, unlimited access — allow playback without restrictions
+        if (isAdmin()) return true;
+
         var access = checkAccess();
 
         switch (access) {
@@ -484,6 +507,7 @@ window.AccessControl = (function () {
         // Auth helpers
         isLoggedIn: isLoggedIn,
         isGuest: isGuest,
+        isAdmin: isAdmin,
 
         // Constants
         GUEST_TRIAL_SECONDS: GUEST_TRIAL_SECONDS,

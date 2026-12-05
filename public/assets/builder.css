@@ -127,6 +127,12 @@ textarea{font-family:inherit}
 .pill.lilac{background:rgba(201,167,255,.2);color:#c9a7ff}
 .pill.danger{background:rgba(255,82,82,.2);color:#ff8a8a}
 .pill.muted{background:rgba(255,255,255,.08);opacity:.8}
+#upload-progress{display:grid;gap:6px;margin:4px 0 2px}
+#upload-progress small{font-size:.72rem;color:#9a8f9d}
+#upload-progress progress{width:100%;height:6px;appearance:none;border:0;border-radius:99px;background:rgba(255,255,255,.09);overflow:hidden}
+#upload-progress progress::-webkit-progress-bar{background:rgba(255,255,255,.09)}
+#upload-progress progress::-webkit-progress-value{background:var(--accent,#ff846d)}
+#upload-progress progress::-moz-progress-bar{background:var(--accent,#ff846d)}
 .live-split{align-items:start}
 .live-table small{display:block;font-size:.68rem;opacity:.7}
 .feed-chip{display:inline-block;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.72rem;padding:3px 8px;border-radius:99px;background:rgba(255,255,255,.07);vertical-align:middle}
