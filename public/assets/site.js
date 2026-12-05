@@ -344,6 +344,7 @@ function applyAccess(data){
       if (Auth.isAdmin()) {
         access.admin = true;
         access.loggedIn = true;
+        access.lyrics = true; // Admin gets full, unlimited lyrics access without subscription
         access.role = 'admin';
         // Read admin user info directly from adminSession to avoid Auth.currentUser()
         // side effects (clearAll on expired sessions)
