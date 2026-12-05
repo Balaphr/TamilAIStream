@@ -62,10 +62,22 @@
     <div class="builder-login-screen" id="loginScreen">
         <div class="builder-login-particles" id="loginParticles"></div>
         <div class="login-card">
+            <aside class="builder-attached-visual">
+                <a class="builder-attached-brand" href="/">
+                    <span class="builder-attached-mark" data-brand-logo><img src="/assets/logo.svg" alt=""></span>
+                    <span data-brand-text>TamilAI.stream</span>
+                </a>
+                <div class="builder-attached-copy">
+                    <p class="overline">MADE FOR YOUR MUSIC</p>
+                    <h2>Your sound.<br><span>Your studio.</span></h2>
+                    <p>Every station, every song, every detail — beautifully yours to create.</p>
+                    <div class="builder-attached-line"><i></i><span>ONE PLACE. ENDLESS POSSIBILITIES.</span></div>
+                </div>
+            </aside>
             <div class="login-logo">
-                <div class="logo-icon"><img src="/assets/logo.svg" alt=""></div>
-                <h1 data-brand-text>TamilAI.stream</h1>
-                <span>Admin Panel</span>
+                <p class="overline">TAMILAI CREATOR STUDIO</p>
+                <h1>Welcome back.</h1>
+                <span>Sign in to manage your music, your website, and everything in between.</span>
             </div>
             <div class="login-tabs">
                 <button class="login-tab active" data-tab="signin">Sign In</button>
@@ -4277,6 +4289,10 @@
         songsFmTheme.rel = 'stylesheet';
         songsFmTheme.href = '/songs-fm-theme.css';
         document.head.appendChild(songsFmTheme);
+        const attachedBuilderTheme = document.createElement('link');
+        attachedBuilderTheme.rel = 'stylesheet';
+        attachedBuilderTheme.href = '/builder-attached.css';
+        document.head.appendChild(attachedBuilderTheme);
     </script>
 </body>
 </html>

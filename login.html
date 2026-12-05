@@ -13,61 +13,39 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>TamilAI.stream — Sign In</title>
     <meta name="description" content="Tamil AI FM — AI-powered Tamil music &amp; live radio streaming.">
-    <meta name="theme-color" content="#05080f">
+    <meta name="theme-color" content="#100d14">
     <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="TamilAI.stream">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="login.css">
+    <link rel="stylesheet" href="login-attached.css">
 </head>
 <body>
-    <!-- AI Animation Background -->
-    <div class="ai-bg">
-        <canvas id="particles-canvas"></canvas>
-        <div class="ai-glow ai-glow-1"></div>
-        <div class="ai-glow ai-glow-2"></div>
-        <div class="ai-glow ai-glow-3"></div>
-    </div>
-
-    <!-- Main Auth Layout -->
-    <main class="auth-layout">
-        <!-- Left: Branding -->
-        <div class="auth-brand">
-            <div class="auth-brand-inner">
-                <div class="brand-logo">
-                    <div class="logo-icon-3d">
-                        <div class="logo-icon-inner" data-brand-logo></div>
-                        <div class="logo-glow"></div>
-                    </div>
-                    <h1 class="brand-title-3d" data-brand-text>TamilAI.stream</h1>
-                    <span class="brand-tagline" data-brand-tagline>YOUR SOUND. YOUR SPACE.</span>
-                </div>
-                <div class="brand-features">
-                    <div class="brand-feature">
-                        <i class="fa-solid fa-music"></i>
-                        <div><strong>100+ Live Stations</strong><span>24/7 Tamil FM radio streaming</span></div>
-                    </div>
-                    <div class="brand-feature">
-                        <i class="fa-solid fa-wand-magic-sparkles"></i>
-                        <div><strong>AI Recommendations</strong><span>Smart music discovery & curation</span></div>
-                    </div>
-                    <div class="brand-feature">
-                        <i class="fa-solid fa-headphones"></i>
-                        <div><strong>Personalized Radio</strong><span>Your favorites, your way, anywhere</span></div>
-                    </div>
-                </div>
+    <main class="acct-shell">
+        <aside class="acct-hero">
+            <a class="acct-brand" href="/" aria-label="TamilAI.stream home">
+                <span class="acct-logo" data-brand-logo><img src="/assets/logo.svg" alt=""></span>
+                <span><b data-brand-text>TamilAI.stream</b></span>
+            </a>
+            <div class="acct-hero-copy">
+                <p class="acct-eyebrow">MEMBERSHIP</p>
+                <h1>Your music.<br><span>Unlocked.</span></h1>
+                <p class="acct-lead">Unlimited FM, the full song library, lyrics and an ad-free player — on every device.</p>
+                <ul class="acct-benefits">
+                    <li><i>♪</i> 420+ live Tamil stations</li>
+                    <li><i>★</i> Songs, lyrics and full screen player</li>
+                    <li><i>⚡</i> Ad-free listening on Pro</li>
+                </ul>
             </div>
-        </div>
+            <div class="acct-disc" aria-hidden="true"><div class="acct-disc-inner"></div></div>
+            <a class="acct-back" href="/">← Back to the music</a>
+        </aside>
 
-        <!-- Right: Auth Form -->
-        <div class="auth-form-side">
-            <div class="auth-card">
+        <div class="acct-main auth-form-side">
+            <div class="acct-card auth-card">
                 <!-- Login View -->
                 <div class="auth-view active" id="loginView">
                     <div class="auth-welcome">
@@ -486,30 +464,18 @@
     <script defer src="brand-config.js"></script>
     <script>
         document.addEventListener('DOMContentLoaded', function() {
-            if (typeof UnifiedPlayer !== 'undefined') UnifiedPlayer.init();
-
-            // Show admin quick access ONLY for admin users.
-            // Hidden by default for public users.
             try {
                 if (typeof Auth !== 'undefined' && Auth.isAuthenticated()) {
                     const user = Auth.currentUser();
-                    const isAdmin = user && (
-                        user.email === 'admin@tamilaistream.com' ||
-                        (user.email || '').toLowerCase().startsWith('admin')
-                    );
-                    if (isAdmin) {
+                    if (user && (user.email === 'admin@tamilaistream.com' || (user.email || '').toLowerCase().startsWith('admin'))) {
                         const adminSection = document.querySelector('.admin-quick-access');
                         if (adminSection) adminSection.style.display = '';
                     }
                 }
-            } catch (e) {}
+            } catch (error) {
+                console.error('Unable to check admin login visibility:', error);
+            }
         });
-    </script>
-    <script>
-        const songsFmTheme = document.createElement('link');
-        songsFmTheme.rel = 'stylesheet';
-        songsFmTheme.href = '/songs-fm-theme.css';
-        document.head.appendChild(songsFmTheme);
     </script>
 </body>
 </html>
