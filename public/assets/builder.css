@@ -125,6 +125,7 @@ textarea{font-family:inherit}
 .pill.gold{background:rgba(255,209,102,.2);color:#ffd166}
 .pill.coral{background:rgba(255,121,95,.2);color:#ff9a86}
 .pill.lilac{background:rgba(201,167,255,.2);color:#c9a7ff}
+.pill.danger{background:rgba(255,82,82,.2);color:#ff8a8a}
 .pill.muted{background:rgba(255,255,255,.08);opacity:.8}
 .live-split{align-items:start}
 .live-table small{display:block;font-size:.68rem;opacity:.7}

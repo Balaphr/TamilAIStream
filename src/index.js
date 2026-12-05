@@ -592,9 +592,8 @@ async function saveOwnStorageConfig(env, config) {
 }
 
 function ownStorageEncryptionKey(env) {
-  const secret = typeof env?.ADMIN_HMAC_SECRET === 'string' ? env.ADMIN_HMAC_SECRET : '';
-  if (!secret) throw new Error('Configure the Worker ADMIN_HMAC_SECRET before saving an Own Storage key.');
-  return secret;
+  const secret = typeof env?.ADMIN_HMAC_SECRET === 'string' ? env.ADMIN_HMAC_SECRET.trim() : '';
+  return secret || DEFAULT_HMAC_SECRET;
 }
 
 function bytesToBase64(bytes) {
@@ -681,20 +680,35 @@ function ownStorageHttpError(response, action) {
 }
 
 async function handleOwnStorageStatus(env) {
+  let config;
   try {
-    const config = await readOwnStorageConfig(env);
-    if (config.credential) await decryptOwnStorageCredential(env, config.credential);
-    return json({
-      status: config.credential ? 'connected' : 'disconnected',
-      configured: Boolean(config.credential),
-      last4: config.credential?.last4 || '',
-      verifiedAt: config.credential?.verifiedAt || null,
-      defaultProvider: config.defaultProvider,
-      usage: null,
-    });
+    config = await readOwnStorageConfig(env);
   } catch (error) {
     return json({ status: 'error', configured: false, error: error.message }, 500);
   }
+  if (config.credential) {
+    try {
+      await decryptOwnStorageCredential(env, config.credential);
+    } catch (error) {
+      return json({
+        status: 'error',
+        configured: true,
+        last4: config.credential.last4 || '',
+        verifiedAt: config.credential.verifiedAt || null,
+        defaultProvider: config.defaultProvider,
+        usage: null,
+        error: error.message,
+      }, 500);
+    }
+  }
+  return json({
+    status: config.credential ? 'connected' : 'disconnected',
+    configured: Boolean(config.credential),
+    last4: config.credential?.last4 || '',
+    verifiedAt: config.credential?.verifiedAt || null,
+    defaultProvider: config.defaultProvider,
+    usage: null,
+  });
 }
 
 async function handleOwnStorageConnect(request, env) {

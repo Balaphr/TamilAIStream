@@ -1000,7 +1000,8 @@ body {
     .ytm-main-content { margin-left: 0; width: 100%; }
 
     /* 5. Home player sits flush to the bottom now the bottom nav is gone */
-    body.home-active 
+    body.home-active {
+    }
 }
 
 /* Small phones: drop the brand for even more tab space */

@@ -545,3 +545,79 @@ test('Own Storage Trash reconciliation removes externally trashed audio from the
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Own Storage status and connect work without ADMIN_HMAC_SECRET', async () => {
+  const { bucket, env } = await setup([]);
+  delete env.ADMIN_HMAC_SECRET;
+  const login = await request(env, '/api/admin/login', 'POST', {
+    username: 'admin@tamilaistream.com',
+    password: 'admin@123',
+  });
+  assert.equal(login.response.status, 200);
+  const token = login.data.csrf;
+  const apiKey = 'own-storage-no-secret-key-5678';
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    if (url.pathname === '/api/verify') return new Response(null, { status: 200 });
+    return new Response(null, { status: 404 });
+  };
+  try {
+    const before = await request(env, '/api/admin/own-storage/status', 'GET', undefined, token);
+    assert.equal(before.response.status, 200);
+    assert.equal(before.data.status, 'disconnected');
+    assert.equal(before.data.error, undefined);
+
+    const connected = await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey }, token);
+    assert.equal(connected.response.status, 200);
+    assert.equal(connected.data.status, 'connected');
+    assert.equal(connected.data.last4, '5678');
+    assert.equal(JSON.stringify(connected.data).includes(apiKey), false);
+
+    const savedConfig = await (await bucket.get('builder-own-storage.json')).text();
+    assert.equal(savedConfig.includes(apiKey), false);
+
+    const status = await request(env, '/api/admin/own-storage/status', 'GET', undefined, token);
+    assert.equal(status.response.status, 200);
+    assert.equal(status.data.status, 'connected');
+    assert.equal(status.data.last4, '5678');
+    assert.equal(JSON.stringify(status.data).includes(apiKey), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Own Storage status reports a decrypt error after ADMIN_HMAC_SECRET rotates but disconnect still works', async () => {
+  const { env, token } = await setup([]);
+  const apiKey = 'own-storage-rotate-key-9012';
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    if (url.pathname === '/api/verify') return new Response(null, { status: 200 });
+    return new Response(null, { status: 404 });
+  };
+  try {
+    const connected = await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey }, token);
+    assert.equal(connected.response.status, 200);
+
+    const rotated = { ...env, ADMIN_HMAC_SECRET: 'rotated-secret' };
+    const login = await request(rotated, '/api/admin/login', 'POST', {
+      username: 'admin@tamilaistream.com',
+      password: 'admin@123',
+    });
+    assert.equal(login.response.status, 200);
+
+    const status = await request(rotated, '/api/admin/own-storage/status', 'GET', undefined, login.data.csrf);
+    assert.equal(status.response.status, 500);
+    assert.equal(status.data.status, 'error');
+    assert.equal(status.data.configured, true);
+    assert.equal(status.data.last4, '9012');
+    assert.match(status.data.error, /decrypt/i);
+
+    const disconnected = await request(rotated, '/api/admin/own-storage/disconnect', 'POST', undefined, login.data.csrf);
+    assert.equal(disconnected.response.status, 200);
+    assert.equal(disconnected.data.status, 'disconnected');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

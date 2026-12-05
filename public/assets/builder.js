@@ -15,7 +15,7 @@ async function api(path,opts={}){
  let body=opts.body;if(body && !(body instanceof FormData)){headers['Content-Type']='application/json';body=JSON.stringify(body)}
  const r=await fetch(path,{method,headers,body,cache:'no-store'});
  let data={};try{data=await r.json()}catch{}
- if(!r.ok){const err=new Error(data.error||`Request failed (${r.status})`);err.status=r.status;throw err}
+ if(!r.ok){const err=new Error(data.error||`Request failed (${r.status})`);err.status=r.status;err.data=data;throw err}
  return data;
 }
 function applyBrand(s){
@@ -1252,7 +1252,7 @@ function renderStudioSettings(){
     const s=d.settings||{}, f=d.features||{};
     let ownStorage;
     try{ownStorage=await api('/api/admin/own-storage/status');defaultStorageProvider=ownStorage.defaultProvider==='own'?'own':'r2'}
-    catch(e){ownStorage={status:'error',configured:false,error:e.message,defaultProvider:defaultStorageProvider}}
+    catch(e){const d=e.data||{};ownStorage={status:'error',configured:Boolean(d.configured),last4:d.last4||'',verifiedAt:d.verifiedAt||null,error:e.message,defaultProvider:d.defaultProvider||defaultStorageProvider}}
     const num=(key,label,hint,min,max)=>`<label class="field">${label}<input type="number" id="pref-${key}" value="${esc(s[key]??'')}" min="${min}" max="${max}"><small>${esc(hint||'')}</small></label>`;
     const text=(key,label,hint,max=160,full)=>`<label class="field ${full?'full':''}">${label}<input id="pref-${key}" maxlength="${max}" value="${esc(s[key]??'')}"><small>${esc(hint||'')}</small></label>`;
     const toggle=(key,label,hint)=>`<label class="check-row"><input type="checkbox" id="pref-${key}" ${s[key]!==false?'checked':''}><span><b>${esc(label)}</b><small>${esc(hint||'')}</small></span></label>`;
@@ -1333,6 +1333,10 @@ function renderStudioSettings(){
        </div>
        <p class="fine-print">Cloudflare R2 remains available. Own Storage does not document storage-usage or active-file-list endpoints, so those totals are unavailable here. Builder items remain manageable, and provider Trash is shown in the Trash section.</p>
      </div>`;
+    if(ownStorage.status==='error'){
+      const msg=document.getElementById('own-storage-message');
+      if(msg){msg.className='form-error full';error(msg,ownStorage.error||'Own Storage status could not be checked.')}
+    }
     const collect=()=>{
       const out={accessMode:document.getElementById('pref-accessMode').value,otpMode:document.getElementById('pref-otpMode').value};
       for(const key of ['brandName','brandTagline','contactEmail','supportPhone','payCurrency','upiId','upiName','maintenanceText','registrationsClosedText','celebrateMessage']){
@@ -1374,15 +1378,16 @@ function renderStudioSettings(){
         const result=await api('/api/admin/own-storage/connect',{method:'POST',body:{apiKey:input.value}});
         defaultStorageProvider=result.defaultProvider==='own'?'own':'r2';
         document.getElementById('storage-default-provider').value=defaultStorageProvider;
-        input.placeholder=`Saved (••••${result.last4}) — leave blank to test the saved key`;
+        input.value='';input.placeholder=`Saved (••••${result.last4}) — leave blank to test the saved key`;
         status.textContent='Connected';status.className='pill coral';
         document.getElementById('own-storage-disconnect').disabled=false;
         message.hidden=false;message.className='fine-print full';message.textContent='Connection verified and key saved securely.';
         notify('Own Storage connected.');
       }catch(err){
         status.textContent='Error';status.className='pill danger';
+        message.className='form-error full';
         error(message,err.message);
-      }finally{input.value='';button.disabled=false}
+      }finally{button.disabled=false}
     });
     document.getElementById('own-storage-disconnect')?.addEventListener('click',async()=>{
       if(!confirm('Disconnect Own Storage? This removes the saved encrypted key but does not delete any stored files.'))return;
@@ -1392,6 +1397,7 @@ function renderStudioSettings(){
         const result=await api('/api/admin/own-storage/disconnect',{method:'POST'});
         status.textContent='Disconnected';status.className='pill muted';input.placeholder='Enter your API key';input.value='';
         document.getElementById('own-storage-connect').disabled=false;
+        noError(document.getElementById('own-storage-message'));
         notify('Own Storage disconnected. Stored files were not changed.');
       }catch(err){notify(err.message)}
       finally{button.disabled=false}
