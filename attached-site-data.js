@@ -1,0 +1,143 @@
+(function (global) {
+    'use strict';
+
+    const FALLBACK_COVER = '/assets/fallback-cover.jpg';
+
+    function readStore(method) {
+        try {
+            const value = global.DataStore?.[method]?.();
+            return Array.isArray(value) ? value : [];
+        } catch (error) {
+            console.error(`[AttachedSiteData] Could not read ${method}.`, error);
+            return [];
+        }
+    }
+
+    function firstValue(item, keys) {
+        for (const key of keys) {
+            const value = item?.[key];
+            if (typeof value === 'string' && value.trim()) return value.trim();
+        }
+        return '';
+    }
+
+    function isPublished(item) {
+        const status = String(item.status || '').toLowerCase();
+        return item.enabled !== false &&
+            item.isEnabled !== false &&
+            !['disabled', 'inactive', 'deleted', 'draft', 'pending'].includes(status);
+    }
+
+    function asSiteItem(item, mediaType, index, featuredIds, hasExplicitFeatured) {
+        if (!item || !isPublished(item)) return null;
+
+        const streamUrl = firstValue(item, ['audioUrl', 'streamUrl', 'url', 'stream_url', 'stream']);
+        if (!streamUrl) return null;
+
+        const id = String(item.id ?? `${mediaType}-${index}`);
+        const featureRank = Number(item.featuredRank);
+        const isFeatured = item.featured === true ||
+            item.isFeatured === true ||
+            featuredIds.has(id) ||
+            (!hasExplicitFeatured && mediaType === 'radio' && index < 6);
+
+        return {
+            id,
+            name: firstValue(item, ['name', 'title', 'songName']) || 'Untitled',
+            description: firstValue(item, ['description', 'artist', 'singer', 'freq', 'city']),
+            category: firstValue(item, ['genre', 'category', 'mood']) || 'Tamil',
+            mediaType,
+            streamUrl,
+            format: item.format === 'hls' || /\.m3u8(?:$|[?#])/i.test(streamUrl) ? 'hls' : 'direct',
+            coverUrl: firstValue(item, ['coverUrl', 'thumbnail', 'albumCover', 'imageUrl', 'image']) || FALLBACK_COVER,
+            featured: isFeatured,
+            featuredRank: Number.isFinite(featureRank) ? featureRank : index,
+            inSection: item.inSection === true
+        };
+    }
+
+    function buildSite() {
+        const featuredRecords = readStore('getFeatured');
+        const featuredIds = new Set(featuredRecords
+            .map(item => typeof item === 'string' ? item : String(item?.id ?? item?.songId ?? item?.itemId ?? ''))
+            .filter(Boolean));
+        const songs = readStore('getSongs');
+        const stations = readStore('getStations');
+        const stationIds = new Set(stations.map(item => String(item?.id ?? '')));
+        const streamUrls = new Set(stations.map(item => firstValue(item, ['audioUrl', 'streamUrl', 'url', 'stream_url', 'stream'])));
+        const attachedStations = (Array.isArray(global.AttachedRadioStations) ? global.AttachedRadioStations : [])
+            .filter(item => item && !stationIds.has(String(item.id ?? '')) &&
+                !streamUrls.has(firstValue(item, ['audioUrl', 'streamUrl', 'url', 'stream_url', 'stream'])) &&
+                global.DataStore?.isDeleted?.('stations', item.id) !== true);
+        const allStations = [...stations, ...attachedStations];
+        const hasExplicitFeatured = featuredIds.size > 0 ||
+            [...songs, ...allStations].some(item => item?.featured === true || item?.isFeatured === true);
+
+        const items = [
+            ...allStations.map((item, index) => asSiteItem(item, 'radio', index, featuredIds, hasExplicitFeatured)),
+            ...songs.map((item, index) => asSiteItem(item, 'song', index, featuredIds, hasExplicitFeatured))
+        ].filter(Boolean);
+
+        return {
+            settings: {
+                pageTitle: 'TamilAI.stream — Your sound, your space',
+                brandName: 'TamilAI',
+                brandSuffix: '.stream',
+                brandTagline: 'YOUR SOUND. YOUR SPACE.',
+                logoUrl: '/assets/logo.svg',
+                faviconUrl: '/assets/logo.svg',
+                accentColor: '#ff795f',
+                backgroundColor: '#100d14',
+                welcomeTitle: 'Discover',
+                welcomeAccent: 'your sound.',
+                announcement: 'TAMIL MUSIC, WHEREVER YOU ARE',
+                heroEnabled: true,
+                heroEyebrow: 'A WORLD OF TAMIL MUSIC',
+                heroTitle: 'Feel every\nfrequency',
+                heroDescription: 'The songs you grew up with. The stations you love. All in one place, always on.',
+                heroButton: 'Start listening',
+                featuredSection: {
+                    visible: true,
+                    eyebrow: 'MADE FOR MUSIC LOVERS',
+                    title: 'Featured stations',
+                    subtitle: 'A few favorites to get you started.'
+                },
+                radioSection: {
+                    visible: true,
+                    eyebrow: 'TUNE IN',
+                    title: 'All stations',
+                    subtitle: 'Live Tamil radio, wherever you are.'
+                },
+                songsSection: {
+                    visible: true,
+                    eyebrow: 'PRESS PLAY',
+                    title: 'Songs',
+                    subtitle: 'Tamil songs from your library.'
+                },
+                sectionOrder: ['featured', 'radio', 'songs'],
+                moviesEnabled: false
+            },
+            items,
+            plans: [],
+            access: {
+                role: 'guest',
+                loggedIn: false,
+                admin: false,
+                plan: 'free',
+                planTitle: 'Free',
+                ads: false,
+                fast: false,
+                lyrics: false,
+                songLimit: 0,
+                songTotal: items.filter(item => item.mediaType === 'song').length,
+                lockedSongs: 0,
+                previewSeconds: 0,
+                nagSeconds: 0,
+                freeMode: true,
+                user: null
+            }
+        };
+    }
+
+    global.AttachedSiteData = { buildSite };
+})(window);

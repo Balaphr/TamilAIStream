@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta id="theme-color" name="theme-color" content="#100d14"><meta id="meta-description" name="description" content="Listen to Tamil radio and music, all in one place.">
+  <title>TamilAI.stream — Your sound, your space</title>
+  <link id="favicon" rel="icon" href="/assets/logo.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<div class="splash" id="splash" aria-hidden="true">
+  <div class="splash-stage">
+    <div class="splash-rings"><i></i><i></i><i></i></div>
+    <img class="splash-logo" src="/assets/logo.svg" alt="">
+    <div class="splash-word"><b>Tamil<span>AI</span></b><em>.stream</em></div>
+    <div class="splash-bars"><i></i><i></i><i></i><i></i><i></i></div>
+  </div>
+</div>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+    <a class="brand" href="/" aria-label="TamilAI home"><img class="brand-mark" data-brand-logo src="/assets/logo.svg" alt=""><span class="brand-word"><b data-brand-name>TamilAI</b><em data-brand-suffix>.stream</em><small data-brand-tagline>YOUR SOUND. YOUR SPACE.</small></span></a>
+    <div class="side-label" data-label="sideMusicLabel">YOUR MUSIC</div>
+    <nav class="side-nav">
+      <button class="side-link active" data-view="discover"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navDiscover">Discover</span><i></i></button>
+      <button class="side-link" data-view="radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">All stations</span></button>
+      <button class="side-link" data-view="songs"><svg><use href="/assets/icons.svg#music"/></svg><span data-label="navSongs">Songs</span></button>
+      <button class="side-link" data-view="favorites"><svg><use href="/assets/icons.svg#heart"/></svg><span data-label="navFavorites">Favourites</span><small id="favorites-count"></small></button>
+      <button class="side-link" data-view="downloads"><svg><use href="/assets/icons.svg#upload"/></svg><span data-label="navDownloads">Downloads</span><small id="downloads-count"></small></button>
+      <button class="side-link side-plans" data-open-plans><svg><use href="/assets/icons.svg#crown"/></svg><span>Plans &amp; upgrades</span></button>
+    </nav>
+    <div class="sidebar-divider"></div>
+    <div class="side-label" data-label="sideMoodLabel">EXPLORE BY MOOD</div>
+    <div class="side-nav side-moods">
+      <button class="mood-link" data-mood="Hits Collection"><span class="mood-dot pink"></span><span data-label="moodHits">Throwback hits</span></button>
+      <button class="mood-link" data-mood="Online Fm"><span class="mood-dot coral"></span><span data-label="moodOnline">Online radio</span></button>
+      <button class="mood-link" data-mood="Devotional"><span class="mood-dot purple"></span><span data-label="moodDevotional">Devotional</span></button>
+      <button class="mood-link" data-mood="Air Fm"><span class="mood-dot gold"></span><span data-label="moodAir">All India Radio</span></button>
+    </div>
+    <div class="side-spacer"></div>
+    <div class="side-card"><div class="mini-orbit"><svg><use href="/assets/icons.svg#spark"/></svg></div><b data-label="sidebarPromoTitle">Your soundtrack starts here.</b><p data-label="sidebarPromoText">Music feels better when it feels like home.</p><button data-view="radio"><span data-label="sidebarPromoButton">Explore stations</span> <span>↗</span></button></div>
+    <button class="side-link side-settings" type="button" data-open-settings><svg><use href="/assets/icons.svg#settings"/></svg><span data-label="navSettings">Settings</span></button>
+    <a class="side-studio" href="/builder.html" data-studio-link hidden><svg><use href="/assets/icons.svg#settings"/></svg> <span data-label="sidebarStudioLabel">Studio &amp; settings</span> <span>↗</span></a>
+  </aside>
+  <div class="content-wrap">
+    <header class="topbar">
+      <div class="mobile-brand"><a href="/" class="mobile-logo"><img data-brand-logo src="/assets/logo.svg" alt=""><b data-brand-name>TamilAI</b><em data-brand-suffix>.stream</em></a></div>
+      <div class="header-welcome"><span class="greeting-dot"></span><span id="announcement">TAMIL MUSIC, WHEREVER YOU ARE</span></div>
+      <label class="search-box"><svg><use href="/assets/icons.svg#search"/></svg><input id="search" type="search" autocomplete="off" placeholder="Search stations, artists or moods" aria-label="Search stations and songs"><kbd>⌘ K</kbd></label>
+      <div class="top-actions"><span class="on-air"><span class="live-dot"></span> <span data-label="topStatusLabel">THE MUSIC IS ON</span></span><button class="account-chip" id="account-open" aria-label="Account and plans"><span class="account-dot" aria-hidden="true">♪</span><span class="account-avatar-fallback" id="account-avatar-fallback" hidden aria-hidden="true">A</span><img class="account-avatar" id="account-avatar" alt="" hidden><span id="account-name">Sign in</span></button><a class="studio-link" href="/builder.html" data-studio-link hidden><svg><use href="/assets/icons.svg#settings"/></svg><span data-label="studioLinkLabel">Studio</span><svg class="up-icon"><use href="/assets/icons.svg#arrow-up-right"/></svg></a></div>
+    </header>
+    <main class="main" id="main">
+      <div class="page-heading"><div><p class="overline"><span data-label="welcomeEyebrow">YOUR SOUNDTRACK STARTS HERE</span> <span>✦</span></p><h1 id="page-title">Discover <span>your sound.</span></h1></div><div class="today-chip"><span class="live-dot"></span> <span data-label="todayChipLabel">MADE FOR MUSIC LOVERS</span></div></div>
+      <section id="hero" class="hero" aria-labelledby="hero-title">
+        <img id="hero-image" src="/assets/hero.jpg" alt="Woman listening to music on headphones" fetchpriority="high">
+        <div class="hero-overlay"></div><div class="hero-content">
+          <div class="hero-eyebrow"><span class="sound-wave"><i></i><i></i><i></i><i></i><i></i></span><span id="hero-eyebrow">A WORLD OF TAMIL MUSIC</span></div>
+          <h2 id="hero-title">Feel every<br>frequency<span class="hero-period">.</span></h2>
+          <p id="hero-description">The songs you grew up with. The stations you love. All in one place, always on.</p>
+          <div class="hero-actions"><button class="primary-button" id="hero-play"><svg><use href="/assets/icons.svg#play"/></svg><span id="hero-button-text">Start listening</span></button><button class="secondary-button" data-view="radio"><span data-label="heroExploreButton">Explore all</span> <svg><use href="/assets/icons.svg#arrow-right"/></svg></button></div>
+        </div><div class="hero-number"><span>01</span> / 01 <i></i></div>
+        <div class="hero-stamp"><span data-label="heroStampTop">GOOD MUSIC</span><b>✳</b><span data-label="heroStampBottom">GOOD MOOD</span></div>
+      </section>
+      <div class="vibe-strip"><div><span class="sparkle">✳</span> <span data-label="stripLabel">YOUR MUSIC, YOUR WAY</span></div><span data-label="stripOne">LIVE RADIO</span><i>•</i><span data-label="stripTwo">TAMIL HITS</span><i>•</i><span data-label="stripThree">THE GOOD OLD DAYS</span><span class="strip-right"><span data-label="stripEnd">A LITTLE JOY, ON REPEAT</span> ↗</span></div>
+      <div id="sections"></div>
+      <footer class="site-footer"><div><span class="footer-logo">✳</span><b data-brand-name>TamilAI</b><span data-brand-suffix>.stream</span></div><p id="footer-text">Made for the music that feels like home.</p><div class="social-links" id="social-links"></div><a href="/builder.html" data-studio-link hidden><span data-label="footerStudioLabel">Manage your studio</span> <svg><use href="/assets/icons.svg#arrow-up-right"/></svg></a></footer>
+    </main>
+  </div>
+</div>
+<nav class="mobile-nav" aria-label="Mobile navigation"><button data-view="discover" id="mnav-home" class="active"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navHomeLabel">Home</span></button><button type="button" id="mnav-search"><svg><use href="/assets/icons.svg#search"/></svg><span data-label="navSearchLabel">Search</span></button><button type="button" id="mnav-settings"><svg><use href="/assets/icons.svg#settings"/></svg><span data-label="navSettingsLabel">Settings</span></button></nav>
+<footer class="player" aria-label="Audio player">
+  <div class="now-playing"><div class="player-art"><img id="player-cover" src="/assets/fallback-cover.jpg" alt=""></div><div class="track-info"><div class="player-kicker" id="player-kicker">YOUR SOUNDTRACK</div><strong id="player-title"><span class="scroll-text">Pick a station</span></strong><span id="player-subtitle"><span class="scroll-text">Good music is waiting for you</span></span></div><button class="icon-button player-favorite" id="player-favorite" aria-label="Add current station to favourites" disabled><svg><use href="/assets/icons.svg#heart"/></svg></button></div>
+  <div class="player-center"><div class="player-controls"><button class="icon-button optional-control" id="shuffle" aria-label="Shuffle"><svg><use href="/assets/icons.svg#shuffle"/></svg></button><button class="icon-button" id="previous" aria-label="Previous"><svg><use href="/assets/icons.svg#prev"/></svg></button><button class="player-play" id="player-play" aria-label="Play" disabled><svg><use id="player-play-icon" href="/assets/icons.svg#play"/></svg></button><button class="icon-button" id="next" aria-label="Next"><svg><use href="/assets/icons.svg#next"/></svg></button><button class="icon-button optional-control" id="repeat" aria-label="Repeat recording"><svg><use href="/assets/icons.svg#repeat"/></svg></button></div><div class="player-progress"><span id="elapsed">0:00</span><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek recording" disabled><span id="duration">LIVE</span></div></div>
+  <div class="player-extra"><button class="icon-button" id="fs-open" aria-label="Open full screen player" title="Full screen player"><svg><use href="/assets/icons.svg#expand"/></svg></button><div class="player-badge" id="player-state"><span class="live-dot"></span> READY TO PLAY</div><button class="icon-button volume-button" id="mute" aria-label="Mute"><svg><use id="volume-icon" href="/assets/icons.svg#volume"/></svg></button><input type="range" id="volume" min="0" max="1" step="0.01" value="0.8" aria-label="Volume"></div>
+  <audio id="audio" preload="none"></audio>
+</footer>
+<div class="fs-player" id="fs-player" hidden role="dialog" aria-modal="true" aria-label="Full screen player">
+  <div class="fs-bg" id="fs-bg"></div>
+  <div class="fs-shell">
+    <header class="fs-top">
+      <button class="fs-min" id="fs-close" aria-label="Minimise player"><svg><use href="/assets/icons.svg#chevron-down"/></svg><span>Minimise</span></button>
+      <span class="fs-badge" id="fs-plan">FREE</span>
+      <button class="icon-button fs-fav" id="fs-download" aria-label="Download for offline" hidden><svg><use href="/assets/icons.svg#download"/></svg></button><button class="icon-button fs-fav" id="fs-favorite" aria-label="Add to favourites"><svg><use href="/assets/icons.svg#heart"/></svg></button>
+    </header>
+    <div class="fs-body">
+      <div class="fs-art-wrap">
+        <div class="fs-art"><img id="fs-cover" src="/assets/fallback-cover.jpg" alt=""><span class="fs-vinyl" aria-hidden="true"></span></div>
+        <div class="fs-glow" aria-hidden="true"></div>
+      </div>
+      <div class="fs-detail">
+        <p class="fs-kicker" id="fs-kicker">NOW PLAYING</p>
+        <h2 id="fs-title">Pick a station</h2>
+        <p class="fs-sub" id="fs-subtitle">Good music is waiting for you</p>
+        <div class="fs-tabs" role="tablist">
+          <button class="fs-tab active" data-fs-tab="now" role="tab">Now playing</button>
+          <button class="fs-tab" data-fs-tab="lyrics" role="tab">Lyrics <svg class="fs-lock" id="fs-lyrics-lock" aria-label="Locked"><use href="/assets/icons.svg#lock"/></svg></button>
+          <button class="fs-tab" data-fs-tab="plans" role="tab">Upgrade</button>
+        </div>
+        <div class="fs-panel" id="fs-panel-now">
+          <div class="fs-eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <p class="fs-hint" id="fs-hint">Tap play to start listening.</p>
+        </div>
+        <div class="fs-panel" id="fs-panel-lyrics" hidden><div class="fs-lyrics" id="fs-lyrics"></div></div>
+        <div class="fs-panel" id="fs-panel-plans" hidden><div id="fs-plan-list" class="fs-plan-list"></div><button class="button-primary" id="fs-open-plans">See all plans</button></div>
+        <div class="fs-controls">
+          <div class="fs-buttons">
+            <button class="icon-button" id="fs-shuffle" aria-label="Shuffle"><svg><use href="/assets/icons.svg#shuffle"/></svg></button>
+            <button class="icon-button" id="fs-prev" aria-label="Previous"><svg><use href="/assets/icons.svg#prev"/></svg></button>
+            <button class="player-play fs-play" id="fs-play" aria-label="Play" disabled><svg><use id="fs-play-icon" href="/assets/icons.svg#play"/></svg></button>
+            <button class="icon-button" id="fs-next" aria-label="Next"><svg><use href="/assets/icons.svg#next"/></svg></button>
+            <button class="icon-button" id="fs-repeat" aria-label="Repeat"><svg><use href="/assets/icons.svg#repeat"/></svg></button>
+          </div>
+          <div class="fs-progress"><span id="fs-elapsed">0:00</span><input type="range" id="fs-seek" min="0" max="1000" value="0" aria-label="Seek"><span id="fs-duration">LIVE</span></div>
+          <div class="fs-volume"><button class="icon-button" id="fs-mute" aria-label="Mute"><svg><use id="fs-volume-icon" href="/assets/icons.svg#volume"/></svg></button><input type="range" id="fs-volume" min="0" max="1" step="0.01" value="0.8" aria-label="Volume"></div>
+        </div>
+      </div>
+    </div>
+    <div class="fs-upnext">
+      <div class="fs-upnext-head"><h3>Up next</h3><button type="button" class="fs-upnext-all" id="fs-upnext-all">Browse all</button></div>
+      <div class="fs-upnext-list" id="fs-queue"></div>
+    </div>
+  </div>
+</div>
+
+<dialog class="site-dialog auth-dialog" id="login-dialog">
+  <form id="login-form" class="dialog-inner">
+    <button type="button" class="dialog-close" data-close="login-dialog" aria-label="Close">✕</button>
+    <p class="dialog-eyebrow">TAMILAI.ACCOUNT</p>
+    <h2 id="auth-title">Welcome back</h2>
+    <p class="dialog-sub" id="auth-sub">Sign in to keep listening without limits.</p>
+    <div class="auth-tabs"><button type="button" class="auth-tab active" data-auth-tab="login">Sign in</button><button type="button" class="auth-tab" data-auth-tab="register">Create account</button></div>
+    <label class="dialog-field" id="auth-name-field" hidden>Your name<input id="auth-name" type="text" autocomplete="name" maxlength="60" placeholder="Your name"></label>
+    <label class="dialog-field">Email<input id="auth-email" type="email" autocomplete="email" maxlength="160" placeholder="you@example.com" required></label>
+    <label class="dialog-field">Password<span class="password-wrap"><input id="auth-password" type="password" autocomplete="current-password" minlength="8" maxlength="256" placeholder="At least 8 characters" required><button type="button" class="password-toggle" id="auth-toggle" aria-label="Show password">Show</button></span></label>
+    <p class="dialog-error" id="auth-error" hidden></p>
+    <button class="button-primary auth-submit" id="auth-submit" type="submit">Sign in</button>
+    <p class="dialog-note">No account? Listening is limited to a 30-second preview. Accounts are free to create — plans start at <b id="auth-price">₹99</b> / month.</p>
+  </form>
+</dialog>
+
+<dialog class="site-dialog plans-dialog" id="plans-dialog">
+  <div class="dialog-inner">
+    <button  type="button" class="dialog-close" data-close="plans-dialog" aria-label="Close">✕</button>
+    <p class="dialog-eyebrow">MEMBERSHIP</p>
+    <h2 id="plans-title">Choose your plan</h2>
+    <p class="dialog-sub" id="plans-sub">Unlimited listening, no interruptions. Cancel anytime.</p>
+    <div class="plan-grid" id="plan-grid"></div>
+    <p class="dialog-note" id="billing-note">Demo billing: plans activate instantly for review. Connect your payment gateway for live payments.</p>
+    <p class="dialog-error" id="plans-error" hidden></p>
+  </div>
+</dialog>
+
+<aside class="nag" id="nag" hidden aria-live="polite">
+  <div class="nag-top"><span class="nag-dot"></span><b id="nag-title">Unlock unlimited listening</b></div>
+  <p id="nag-text">You are on the free preview. Plans start at ₹99 / month.</p>
+  <div class="nag-actions"><button class="button-primary" id="nag-cta">View plans</button><button class="nag-close" id="nag-close" aria-label="Dismiss">✕</button></div>
+</aside>
+
+<div class="ad-overlay" id="ad-overlay" hidden>
+  <div class="ad-card">
+    <p class="ad-label" id="ad-label">SPONSORED</p>
+    <h3 id="ad-title">Your brand, in every ear</h3>
+    <p id="ad-text">Reach thousands of Tamil music lovers every day.</p>
+    <div class="ad-actions"><a class="button-primary" id="ad-cta" href="/login.html">Advertise with us</a><button class="button-ghost" id="ad-skip" disabled>Skip in <b id="ad-timer">10</b>s</button></div>
+    <p class="ad-hint">Ads keep the free tiers running. <button class="link-button" id="ad-upgrade">Go ad-free with ₹499</button></p>
+  </div>
+</div>
+
+<dialog class="site-dialog sheet-dialog" id="search-sheet">
+  <div class="dialog-inner sheet-inner">
+    <button type="button" class="dialog-close" data-close="search-sheet" aria-label="Close">✕</button>
+    <p class="dialog-eyebrow">SEARCH TAMILAI</p>
+    <h2 id="sheet-search-title">Find your sound</h2>
+    <div class="sheet-search-box"><svg><use href="/assets/icons.svg#search"/></svg><input id="sheet-search" type="search" placeholder="Station, song, singer or mood" autocomplete="off" aria-label="Search stations and songs"></div>
+    <div class="sheet-results" id="sheet-results"></div>
+  </div>
+</dialog>
+
+<dialog class="site-dialog sheet-dialog settings-dialog" id="settings-sheet">
+  <div class="dialog-inner sheet-inner">
+    <button type="button" class="dialog-close" data-close="settings-sheet" aria-label="Close">✕</button>
+    <p class="dialog-eyebrow">YOUR ACCOUNT</p>
+    <h2 id="settings-title">Settings</h2>
+    <p class="dialog-sub" id="settings-sub">Your account, your plan and your player — all in one place.</p>
+    <div class="set-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" class="set-tab active" data-set-tab="account" role="tab">Account</button>
+      <button type="button" class="set-tab" data-set-tab="plan" role="tab" id="set-tab-plan">Plan &amp; billing</button>
+      <button type="button" class="set-tab" data-set-tab="playback" role="tab">Playback</button>
+      <button type="button" class="set-tab" data-set-tab="help" role="tab" id="set-tab-help">Help</button>
+    </div>
+
+    <section class="set-panel" data-set-panel="account" role="tabpanel">
+      <div class="settings-account" id="settings-account"></div>
+      <form class="set-form" id="profile-form" autocomplete="on" hidden>
+        <p class="set-section-title">Your name</p>
+        <label class="dialog-field">Display name<input id="profile-name" type="text" maxlength="60" autocomplete="name" placeholder="Your name"></label>
+        <p class="dialog-error" id="profile-error" role="alert" hidden></p>
+        <button class="button-primary" id="profile-save" type="submit">Save name</button>
+      </form>
+      <form class="set-form" id="password-form" autocomplete="on" hidden>
+        <p class="set-section-title">Change password</p>
+        <label class="dialog-field">Current password<input id="pw-current" type="password" autocomplete="current-password" maxlength="256" placeholder="Your current password"></label>
+        <label class="dialog-field">New password<input id="pw-new" type="password" autocomplete="new-password" minlength="8" maxlength="256" placeholder="At least 8 characters"></label>
+        <label class="dialog-field">Repeat new password<input id="pw-repeat" type="password" autocomplete="new-password" minlength="8" maxlength="256" placeholder="Same password again"></label>
+        <p class="dialog-error" id="pw-error" role="alert" hidden></p>
+        <button class="button-primary" id="pw-save" type="submit">Update password</button>
+        <p class="set-hint">Changing your password signs out every other device.</p>
+      </form>
+      <div class="set-links" id="set-account-links"></div>
+    </section>
+
+    <section class="set-panel" data-set-panel="plan" role="tabpanel" hidden>
+      <div id="set-plan-body"></div>
+    </section>
+
+    <section class="set-panel" data-set-panel="playback" role="tabpanel" hidden>
+      <ul class="settings-list">
+        <li><label class="switch-row"><span><b data-label="dataSaverLabel">Data saver</b><small data-label="dataSaverHint">Smaller covers and fewer effects.</small></span><input type="checkbox" id="set-datasaver"><i></i></label></li>
+        <li><label class="switch-row"><span><b data-label="reduceMotionLabel">Reduce motion</b><small>Stop the spinning art and equaliser animation.</small></span><input type="checkbox" id="set-motion"><i></i></label></li>
+        <li><label class="switch-row"><span><b data-label="autoplayLabel">Autoplay next song</b><small>Keep the music going when a song ends.</small></span><input type="checkbox" id="set-autoplay"><i></i></label></li>
+        <li><label class="switch-row"><span><b>Wake lock (keep playing)</b><small>Ask the phone to keep the stream alive in the background.</small></span><input type="checkbox" id="set-wakelock"><i></i></label></li>
+      </ul>
+      <div class="set-links">
+        <button type="button" class="button-ghost" data-open-plans id="settings-plans">Plans &amp; upgrades</button>
+        <button type="button" class="button-ghost" id="settings-assistant">Ask the assistant</button>
+        <button type="button" class="button-ghost" id="settings-downloads">Offline downloads</button>
+      </div>
+      <p class="dialog-note" id="settings-note">Streams are tuned for continuous playback: no re-encoding, one connection, and light graphics while audio runs.</p>
+    </section>
+
+    <section class="set-panel" data-set-panel="help" role="tabpanel" hidden>
+      <div id="help-host"></div>
+    </section>
+    <div class="settings-links" hidden><button type="button" id="settings-help">Help</button></div>
+  </div>
+</dialog>
+
+<dialog class="site-dialog checkout-dialog" id="checkout-dialog">
+  <div class="dialog-inner">
+    <button type="button" class="dialog-close" data-close="checkout-dialog" aria-label="Close checkout">✕</button>
+    <p class="dialog-eyebrow">SECURE CHECKOUT</p>
+    <h2 id="checkout-title">Subscribe</h2>
+    <p class="dialog-sub" id="checkout-sub">Step 1 of 3 · billing details</p>
+    <ol class="checkout-steps" id="checkout-steps" aria-hidden="true">
+      <li data-step-dot="1" class="active"><span>1</span><b>Details</b></li>
+      <li data-step-dot="2"><span>2</span><b>Payment</b></li>
+      <li data-step-dot="3"><span>3</span><b>Verify</b></li>
+    </ol>
+    <div class="checkout-summary" id="checkout-summary"></div>
+
+    <form class="checkout-panel" data-checkout-panel="1" id="checkout-contact-form" autocomplete="on">
+      <div class="checkout-grid">
+        <label class="dialog-field checkout-wide">Full name<input id="co-name" type="text" autocomplete="name" maxlength="80" placeholder="Name on the card" required></label>
+        <label class="dialog-field">Email<input id="co-email" type="email" autocomplete="email" maxlength="160" placeholder="you@example.com" required></label>
+        <label class="dialog-field">Phone<input id="co-phone" type="tel" autocomplete="tel" maxlength="18" placeholder="98765 43210" required></label>
+        <label class="dialog-field checkout-wide">Address<input id="co-address1" type="text" autocomplete="address-line1" maxlength="120" placeholder="House, street" required></label>
+        <label class="dialog-field checkout-wide">Address line 2 <small>(optional)</small><input id="co-address2" type="text" autocomplete="address-line2" maxlength="120" placeholder="Area, landmark"></label>
+        <label class="dialog-field">City<input id="co-city" type="text" autocomplete="address-level2" maxlength="60" placeholder="Chennai" required></label>
+        <label class="dialog-field">State<input id="co-state" type="text" autocomplete="address-level1" maxlength="60" placeholder="Tamil Nadu" required></label>
+        <label class="dialog-field">PIN / ZIP code<input id="co-pincode" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="8" placeholder="600001" required></label>
+        <label class="dialog-field">Country<input id="co-country" type="text" autocomplete="country-name" maxlength="60" value="India"></label>
+      </div>
+      <p class="dialog-error" id="contact-error" role="alert" hidden></p>
+      <button class="button-primary" id="contact-next" type="submit">Continue to payment</button>
+      <p class="checkout-note">We keep only what the receipt needs: your name, contact, PIN code and the last four digits of the card. Card numbers and CVV are never stored.</p>
+    </form>
+
+    <div class="checkout-panel" data-checkout-panel="2" hidden>
+      <div class="pay-methods" role="tablist">
+        <button type="button" class="pay-method active" data-pay-method="upi">UPI · QR code</button>
+        <button type="button" class="pay-method" data-pay-method="card">Credit / debit card</button>
+      </div>
+      <div class="pay-panel" data-pay-panel="upi">
+        <div class="qr-card"><div class="qr-box" id="checkout-qr" aria-label="UPI QR code"></div>
+          <div class="qr-meta"><b id="checkout-upi-id">tamilai@upi</b><small id="checkout-upi-name">Scan with any UPI app</small>
+          <span class="qr-amount" id="checkout-upi-amount">₹499</span></div></div>
+        <p class="checkout-note">Scan the code, pay the exact amount, then tap “I have paid”. Nothing is activated until the one-time code is verified.</p>
+        <button class="button-primary" id="upi-done" type="button">I have paid — send OTP</button>
+      </div>
+      <div class="pay-panel" data-pay-panel="card" hidden>
+        <div class="checkout-grid">
+          <label class="dialog-field checkout-wide">Card number<input id="card-number" type="text" inputmode="numeric" autocomplete="cc-number" maxlength="23" placeholder="4111 1111 1111 1111"></label>
+          <label class="dialog-field checkout-wide">Name on card<input id="card-holder" type="text" autocomplete="cc-name" maxlength="80" placeholder="ARUN KUMAR"></label>
+          <label class="dialog-field">Expiry (MM/YY)<input id="card-exp" type="text" inputmode="numeric" autocomplete="cc-exp" maxlength="5" placeholder="12/29"></label>
+          <label class="dialog-field">CVV<input id="card-cvv" type="password" inputmode="numeric" autocomplete="cc-csc" maxlength="4" placeholder="123"></label>
+          <label class="dialog-field checkout-wide">Card billing ZIP / PIN code<input id="card-zip" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="8" placeholder="Matches your billing PIN"><small>Used for address verification — it must match the PIN above.</small></label>
+        </div>
+        <p class="dialog-error" id="card-error" role="alert" hidden></p>
+        <button class="button-primary" id="card-pay" type="button">Pay &amp; send OTP</button>
+        <p class="checkout-note">Card access control: the billing ZIP must match your address PIN code, and the card is checked before an OTP is sent.</p>
+      </div>
+      <p class="dialog-error" id="method-error" role="alert" hidden></p>
+    </div>
+
+    <div class="checkout-panel" data-checkout-panel="3" hidden>
+      <p class="otp-title">Enter the 6-digit code</p>
+      <p class="otp-hint" id="otp-hint">We sent it to your phone. It expires in 10 minutes.</p>
+      <form id="otp-form" autocomplete="one-time-code">
+        <input id="otp-code" class="otp-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••" aria-label="One-time code">
+        <p class="dialog-error" id="otp-error" role="alert" hidden></p>
+        <button class="button-primary" type="submit" id="otp-verify">Verify &amp; activate</button>
+      </form>
+      <div class="otp-actions"><button type="button" class="link-button" id="otp-resend">Send a new code</button><button type="button" class="link-button" data-close="checkout-dialog">Cancel</button></div>
+      <p class="checkout-note">Verification is mandatory: your plan activates only after this step succeeds.</p>
+    </div>
+
+    <div class="checkout-panel checkout-success" data-checkout-panel="4" hidden>
+      <div class="success-burst" aria-hidden="true">✳</div>
+      <h3 id="success-title">Subscription active</h3>
+      <p id="success-text">Enjoy every song.</p>
+      <div class="receipt" id="success-receipt"></div>
+      <button class="button-primary" data-close="checkout-dialog">Start listening</button>
+    </div>
+    <p class="dialog-error" id="checkout-error" role="alert" hidden></p>
+  </div>
+</dialog>
+
+<div class="petal-layer" id="petal-layer" aria-hidden="true"></div>
+<div class="celebration-banner" id="celebration-banner" role="status" aria-live="polite" hidden><span aria-hidden="true">✿</span><b>பூ கொட்டுறோம்!</b><em>Poo kotranum!</em><small>Your subscription is active — enjoy every song.</small></div>
+
+<button class="ai-fab" id="ai-open" aria-label="Open the music assistant"><svg><use href="/assets/icons.svg#spark"/></svg><span>Ask AI</span></button>
+<section class="ai-panel" id="ai-panel" hidden aria-label="Music assistant">
+  <header class="ai-head"><div><b data-label="assistantTitle">TamilAI Assistant</b><small data-label="assistantSubtitle">Tell me a song and I will play it.</small></div><button type="button" class="ai-close" id="ai-close" aria-label="Close assistant">✕</button></header>
+  <div class="ai-log" id="ai-log" aria-live="polite"></div>
+  <div class="ai-chips" id="ai-chips"></div>
+  <form class="ai-form" id="ai-form"><input id="ai-input" type="text" maxlength="120" placeholder="Type a song, singer or mood…" aria-label="Ask the assistant" autocomplete="off"><button type="submit" aria-label="Send"><svg><use href="/assets/icons.svg#arrow-right"/></svg></button></form>
+</section>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
+<script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
+<script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
+<script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-storage-compat.js"></script>
+<script defer src="/firebase-config.js"></script>
+<script defer src="/firebase-init.js"></script>
+<script defer src="/attached-radio-stations.js"></script>
+<script defer src="/data-store.js"></script>
+<script defer src="/auth.js"></script>
+<script defer src="/user-data-sync.js"></script>
+<script defer src="/r2-config.js"></script>
+<script defer src="/r2-upload.js"></script>
+<script defer src="/r2-content-sync.js"></script>
+<script defer src="/attached-site-data.js"></script>
+<script defer src="/assets/site.js"></script>
+<script>
+  fetch('/api/global-settings').then(response => response.json()).then(data => {
+    if (!data.settings) return;
+    const style = document.createElement('style');
+    let css = ':root {';
+    for (const group of ['colors', 'fonts', 'spacing', 'borderRadius']) {
+      Object.entries(data.settings[group] || {}).forEach(([key, value]) => {
+        if (value) css += `${key}: ${value}; `;
+      });
+    }
+    style.textContent = css + '}';
+    document.head.appendChild(style);
+  }).catch(() => {});
+</script>
+</body>
+</html>
