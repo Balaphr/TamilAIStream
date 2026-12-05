@@ -360,6 +360,8 @@ function applyAccess(data){
           }
         } catch (e) { /* ignore */ }
         access.user = adminUser;
+        // Admin gets full permissions
+        access.perms = { plans: true, account: true, lyrics: true, fs: true };
       } else if (Auth.isAuthenticated()) {
         const u = Auth.currentUser() || {};
         if (!u.isGuest) {
