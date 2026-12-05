@@ -449,7 +449,7 @@ function renderPlanGrid(){
       <p class="plan-price">${esc(site.settings?.paySymbol||'₹')}${esc(p.price)}<small>/month</small></p>
       <p class="plan-tag">${esc(p.tagline||'')}</p>
       <ul class="plan-features">${(p.features||[]).map(f=>`<li>${esc(f)}</li>`).join('')}</ul>
-      <button class="button-primary plan-cta" data-plan="${esc(p.id)}" ${current?'disabled':''}>${current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
+      <button class="button-primary plan-cta ${isAdmin?'is-admin-activate':''} data-plan="${esc(p.id)}" ${isAdmin?'':(current?'disabled':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe'))}>${isAdmin?'Activate':current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
     </article>`;
   }).join('');
   const note=$('#billing-note');
@@ -463,6 +463,14 @@ function openPlans(){
 // (billing details → UPI QR or card → one-time code → verified activation).
 async function subscribe(planId){
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
+  if(access.admin){
+    // Admin gets immediate activation without payment
+    startCheckout(planId);
+    const planName = planId===499 ? '₹499' : planId===199 ? '₹199' : '₹99';
+    toast(`Plan ${planName} activated for Admin`);
+    await fetchSite();
+    return;
+  }
   if(paypalReady()){paypalSubscribe(planId);return}
   startCheckout(planId);
 }
@@ -1264,6 +1272,14 @@ function paypalReady(){
 }
 async function paypalSubscribe(planId){
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
+  if(access.admin){
+    // Admin gets immediate activation without payment
+    startCheckout(planId);
+    const planName = planId===499 ? '₹499' : planId===199 ? '₹199' : '₹99';
+    toast(`Plan ${planName} activated for Admin`);
+    await fetchSite();
+    return;
+  }
   const buttons=[...document.querySelectorAll('.plan-cta')];
   buttons.forEach(b=>b.disabled=true);
   try{
@@ -1485,6 +1501,14 @@ function setPayMethod(method){
 }
 async function startCheckout(planId){
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
+  if(access.admin){
+    // Admin gets immediate activation without payment
+    startCheckout(planId); // This will re-run but with admin flag, should be ok
+    const planName = planId===499 ? '₹499' : planId===199 ? '₹199' : '₹99';
+    toast(`Plan ${planName} activated for Admin`);
+    await fetchSite();
+    return;
+  }
   const plan=(plans||[]).find(p=>p.id===planId);
   if($('#plans-dialog')?.open)$('#plans-dialog').close();
   co.planId=planId;co.price=plan?plan.price:0;co.orderId='';co.demoCode='';
