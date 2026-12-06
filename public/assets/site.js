@@ -343,7 +343,7 @@ function applyAccess(data){
   // (especially admin) is authenticated, causing the account chip to show "Sign in".
   try {
     if (typeof Auth !== 'undefined') {
-      if (Auth.isAdmin()) {
+      if (isAdminAccount()) {
         access.admin = true;
         access.loggedIn = true;
         access.lyrics = true; // Admin gets full, unlimited lyrics access without subscription
@@ -402,6 +402,13 @@ function applyAccess(data){
   paintSettingsAccount();
 }
 function money(n){return `${site.settings?.paySymbol||'₹'}${n}`}
+function isAdminAccount(){
+  if(access.admin===true||window.Auth?.isAdmin?.()===true||window.AccessControl?.isAdmin?.()===true)return true;
+  try{
+    const user=JSON.parse(localStorage.getItem('tamilAIStream_user')||'null');
+    return user?.isAdmin===true||String(user?.role||'').trim().toLowerCase()==='admin';
+  }catch{return false}
+}
 function updateAccountChip(){
   const chip=$('#account-name');if(!chip)return;
   const btn=$('#account-open');
@@ -454,6 +461,7 @@ async function submitAuth(event){
 /* ---------- plans ---------- */
 function renderPlanGrid(){
   const grid=$('#plan-grid');if(!grid)return;
+  const admin=isAdminAccount();
   const paid=plans.filter(p=>p.id!=='free');
   grid.innerHTML=paid.map(p=>{
     const current=access.plan===p.id;
@@ -463,11 +471,11 @@ function renderPlanGrid(){
       <p class="plan-price">${esc(site.settings?.paySymbol||'₹')}${esc(p.price)}<small>/month</small></p>
       <p class="plan-tag">${esc(p.tagline||'')}</p>
       <ul class="plan-features">${(p.features||[]).map(f=>`<li>${esc(f)}</li>`).join('')}</ul>
-      <button class="button-primary plan-cta ${access.admin?'is-admin-activate':''}" data-plan="${esc(p.id)}" ${access.admin?'':(current?'disabled':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe'))}>${access.admin?'Activate':current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
+      <button class="button-primary plan-cta ${admin?'is-admin-activate':''}" data-plan="${esc(p.id)}" ${admin?'':(current?'disabled':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe'))}>${admin?'Activate':current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
     </article>`;
   }).join('');
   const note=$('#billing-note');
-  if(note)note.innerHTML=access.admin?'Admin access is unlimited. Selecting a plan updates the Admin account immediately without payment.':access.loggedIn?`Signed in as <b>${esc(access.user?.email||'')}</b> · ${access.plan==='free'?'Free plan':`${esc(access.planTitle)} plan`}${access.expiresAt?` · renews ${esc(new Date(access.expiresAt).toLocaleDateString())}`:''} · <button type="button" class="link-button" data-open-settings>Manage account</button><br><small>Every payment goes through the secure checkout: billing details, UPI QR or card, then a one-time code. Nothing activates until that code is verified.</small>`:(paypalReady()?'Sign in to subscribe with PayPal — you can cancel any time from your account.':'Sign in to subscribe. Plans are activated only after billing details, payment and a one-time code.');
+  if(note)note.innerHTML=admin?'Admin access is unlimited. Selecting a plan updates the Admin account immediately without payment.':access.loggedIn?`Signed in as <b>${esc(access.user?.email||'')}</b> · ${access.plan==='free'?'Free plan':`${esc(access.planTitle)} plan`}${access.expiresAt?` · renews ${esc(new Date(access.expiresAt).toLocaleDateString())}`:''} · <button type="button" class="link-button" data-open-settings>Manage account</button><br><small>Every payment goes through the secure checkout: billing details, UPI QR or card, then a one-time code. Nothing activates until that code is verified.</small>`:(paypalReady()?'Sign in to subscribe with PayPal — you can cancel any time from your account.':'Sign in to subscribe. Plans are activated only after billing details, payment and a one-time code.');
 }
 function openPlans(){
   renderPlanGrid();
@@ -476,11 +484,11 @@ function openPlans(){
 // A plan is never granted by a tap: the card opens the secure checkout
 // (billing details → UPI QR or card → one-time code → verified activation).
 async function subscribe(planId){
-  if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
-  if(access.admin){
+  if(isAdminAccount()){
     activateAdminPlan(planId);
     return;
   }
+  if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   if(paypalReady()){paypalSubscribe(planId);return}
   startCheckout(planId);
 }
@@ -660,7 +668,7 @@ function closeFs(){
 /* ---------- wiring ---------- */
 document.addEventListener('click',event=>{
   const plan=event.target.closest('[data-plan]');
-  if(plan){access.admin?subscribe(plan.dataset.plan):paypalReady()?paypalSubscribe(plan.dataset.plan):subscribe(plan.dataset.plan);return}
+  if(plan){isAdminAccount()?subscribe(plan.dataset.plan):paypalReady()?paypalSubscribe(plan.dataset.plan):subscribe(plan.dataset.plan);return}
   if(event.target.closest('[data-open-plans]')){openPlans();return}
 });
 document.addEventListener('change',event=>{
@@ -1304,11 +1312,11 @@ function paypalReady(){
   return p.provider==='paypal'&&p.paypalReady;
 }
 async function paypalSubscribe(planId){
-  if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
-  if(access.admin){
+  if(isAdminAccount()){
     activateAdminPlan(planId);
     return;
   }
+  if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   const buttons=[...document.querySelectorAll('.plan-cta')];
   buttons.forEach(b=>b.disabled=true);
   try{
@@ -1424,7 +1432,8 @@ function paintSettingsAccount(){
 async function paintSettingsPlan(){
   const host=$('#set-plan-body');
   if(!host)return;
-  if(!access.loggedIn){
+  const admin=isAdminAccount();
+  if(!access.loggedIn&&!admin){
     host.innerHTML=`<p class="set-hint">Sign in to see your plan and receipts.</p><button type="button" class="button-primary" data-open-login>Sign in</button>`;
     return;
   }
@@ -1441,11 +1450,11 @@ async function paintSettingsPlan(){
       <p class="set-section-title">Current plan</p>
       <p class="set-plan-name">${esc(access.planTitle||'Free')}${access.expiresAt?` <small>· renews ${esc(new Date(access.expiresAt).toLocaleDateString())}</small>`:''}</p>
       ${permOn('plans')?'<button type="button" class="button-primary" data-open-plans>Change plan</button>':''}
-      ${access.plan!=='free'&&access.loggedIn?'<button type="button" class="button-ghost" id="set-cancel">Cancel subscription</button>':''}
+      ${access.plan!=='free'&&access.loggedIn&&!admin?'<button type="button" class="button-ghost" id="set-cancel">Cancel subscription</button>':''}
     </div>
     <p class="set-section-title">Receipts</p>
     ${receipts?`<ul class="set-orders">${receipts}</ul>`:'<p class="set-hint">No payments yet.</p>'}
-    <p class="set-hint">Payments are processed through the secure checkout: billing details, UPI QR or card, then a one-time code. Card numbers are never stored.</p>`;
+    <p class="set-hint">${admin?'Admin access is unlimited. Selecting a plan, including ₹499, updates the Admin account immediately without billing details or payment.':'Payments are processed through the secure checkout: billing details, UPI QR or card, then a one-time code. Card numbers are never stored.'}</p>`;
   $('#set-cancel')?.addEventListener('click',async()=>{
     if(!confirm('Cancel your subscription? You will drop back to the free plan.'))return;
     try{
@@ -1529,11 +1538,11 @@ function setPayMethod(method){
   coError('#method-error','');
 }
 async function startCheckout(planId){
-  if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
-  if(access.admin){
+  if(isAdminAccount()){
     activateAdminPlan(planId);
     return;
   }
+  if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   const plan=(plans||[]).find(p=>p.id===planId);
   if($('#plans-dialog')?.open)$('#plans-dialog').close();
   co.planId=planId;co.price=plan?plan.price:0;co.orderId='';co.demoCode='';
