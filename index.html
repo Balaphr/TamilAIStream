@@ -65,6 +65,21 @@
     </main>
   </div>
 </div>
+<div class="mobile-drawer-root" id="mobile-drawer-root">
+  <button type="button" class="mobile-drawer-open" id="mobile-drawer-open" aria-label="Open navigation" aria-expanded="false" aria-controls="mobile-drawer">
+    <svg><use href="/assets/icons.svg#menu"/></svg>
+  </button>
+  <nav class="mobile-drawer" id="mobile-drawer" aria-label="Main navigation">
+    <div class="mobile-drawer-brand"><a class="brand" href="/" aria-label="TamilAI home"><img class="brand-mark" data-brand-logo src="/assets/logo.svg" alt=""><span class="brand-word"><b data-brand-name>TamilAI</b><em data-brand-suffix>.stream</em></span></a></div>
+    <button class="mobile-drawer-link" data-view="discover"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navDiscover">Discover</span></button>
+    <button class="mobile-drawer-link" data-view="radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">All stations</span></button>
+    <button class="mobile-drawer-link" data-view="songs"><svg><use href="/assets/icons.svg#music"/></svg><span data-label="navSongs">Songs</span></button>
+    <button class="mobile-drawer-link" data-view="favorites"><svg><use href="/assets/icons.svg#heart"/></svg><span data-label="navFavorites">Favourites</span></button>
+    <button class="mobile-drawer-link" data-view="downloads"><svg><use href="/assets/icons.svg#upload"/></svg><span data-label="navDownloads">Downloads</span></button>
+    <button class="mobile-drawer-link mobile-drawer-plans" data-open-plans><svg><use href="/assets/icons.svg#crown"/></svg><span>Plans &amp; upgrades</span></button>
+  </nav>
+  <div class="mobile-drawer-scrim" id="mobile-drawer-scrim"></div>
+</div>
 <nav class="mobile-nav" aria-label="Mobile navigation"><button data-view="discover" id="mnav-home" class="active"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navHomeLabel">Home</span></button><button type="button" id="mnav-search"><svg><use href="/assets/icons.svg#search"/></svg><span data-label="navSearchLabel">Search</span></button><button type="button" id="mnav-settings"><svg><use href="/assets/icons.svg#settings"/></svg><span data-label="navSettingsLabel">Settings</span></button></nav>
 <footer class="player" aria-label="Audio player">
   <div class="now-playing"><div class="player-art"><img id="player-cover" src="/assets/fallback-cover.jpg" alt=""></div><div class="track-info"><div class="player-kicker" id="player-kicker">YOUR SOUNDTRACK</div><strong id="player-title"><span class="scroll-text">Pick a station</span></strong><span id="player-subtitle"><span class="scroll-text">Good music is waiting for you</span></span></div><button class="icon-button player-favorite" id="player-favorite" aria-label="Add current station to favourites" disabled><svg><use href="/assets/icons.svg#heart"/></svg></button></div>

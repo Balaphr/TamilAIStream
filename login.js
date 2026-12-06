@@ -491,11 +491,12 @@ DOM.loginForm?.addEventListener('submit', async function(e) {
         DOM.loginBtn.classList.remove('loading');
         DOM.loginBtn.disabled = false;
         
-        DOM.successTitle.textContent = 'Welcome back!';
-        DOM.successMessage.textContent = 'Redirecting to your dashboard...';
+        const welcomeName = String(userData.name || user.name || '').trim() || String(userData.email || user.email || '').split('@')[0] || 'there';
+        DOM.successTitle.textContent = `Welcome, ${welcomeName}!`;
+        DOM.successMessage.textContent = `Welcome, ${welcomeName}! Redirecting to the music…`;
         DOM.successOverlay.classList.add('visible');
         
-        showToast('Login successful! Welcome back.', 'success');
+        showToast(`Welcome, ${welcomeName}! You're signed in.`, 'success');
         
         setTimeout(() => redirectToHome(), 1500);
         
@@ -597,11 +598,12 @@ DOM.registerForm?.addEventListener('submit', async function(e) {
         DOM.registerBtn.classList.remove('loading');
         DOM.registerBtn.disabled = false;
         
-        DOM.successTitle.textContent = 'Account Created!';
-        DOM.successMessage.textContent = 'Welcome to Tamil AI Stream! Redirecting...';
+        const registerName = String(userData.name || newUser.name || '').trim() || String(userData.email || newUser.email || '').split('@')[0] || 'there';
+        DOM.successTitle.textContent = `Welcome, ${registerName}!`;
+        DOM.successMessage.textContent = `Welcome, ${registerName}! Redirecting to the music…`;
         DOM.successOverlay.classList.add('visible');
         
-        showToast('Account created successfully! Welcome to Tamil AI Stream.', 'success');
+        showToast(`Welcome, ${registerName}! Your account is ready.`, 'success');
         
         setTimeout(() => redirectToHome(), 1500);
         
@@ -660,10 +662,11 @@ async function signInWithGoogle() {
             
             Auth.createSession(userData, true, false);
             
-            showToast(`Welcome ${userData.name}! Signed in with Google.`, 'success');
+            const googleName = String(user.displayName || userData.name || '').trim() || String(user.email || userData.email || '').split('@')[0] || 'there';
+            showToast(`Welcome, ${googleName}! Signed in with Google.`, 'success');
             
-            DOM.successTitle.textContent = 'Welcome!';
-            DOM.successMessage.textContent = 'Signed in with Google successfully. Redirecting...';
+            DOM.successTitle.textContent = `Welcome, ${googleName}!`;
+            DOM.successMessage.textContent = `Welcome, ${googleName}! Signed in with Google. Redirecting…`;
             DOM.successOverlay.classList.add('visible');
             
             setTimeout(() => redirectToHome(), 1500);

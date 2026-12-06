@@ -36,6 +36,9 @@ function applyBrand(s){
 function showAuth(configured=true){$('#startup').hidden=true;$('#studio-view').hidden=true;$('#auth-view').hidden=false;$('#setup-alert').hidden=configured;$('#login-form').hidden=!configured}
 function showStudio(){$('#startup').hidden=true;$('#auth-view').hidden=true;$('#studio-view').hidden=false;$('#user-name').textContent=username+(roleLabel?` · ${roleLabel}`:'');renderAll();setTab(currentTab);updateTrashBadge()}
 async function boot(){
+ let savedTab=null;
+ try{savedTab=localStorage.getItem('tamilai-tab')}catch{}
+ if(typeof savedTab==='string'&&['overview','library','design','listeners','help','trash','settings','preferences','publish'].includes(savedTab))currentTab=savedTab;
  try{
   const [session,publicData]=await Promise.all([api('/api/admin/session'),api('/api/site')]);applyBrand(publicData.settings);
   if(!session.authenticated){showAuth(session.configured);return}
@@ -703,6 +706,7 @@ function setTab(tab){
   const allowed=['overview','library','design','listeners','help','trash','settings','preferences','publish'];
   if(!allowed.includes(tab))return;
   currentTab=tab;
+  try{localStorage.setItem('tamilai-tab',tab)}catch{}
   $$('.tab-view').forEach(x=>x.hidden=x.id!==`${tab}-view`);
   $$('[data-tab]').forEach(x=>{if(x.closest('.studio-nav')||x.closest('.mobile-tabs'))x.classList.toggle('active',x.dataset.tab===tab)});
   const titles={overview:'Overview',library:'Music library',design:'Website design',listeners:'Listeners',help:'Help inbox',trash:'Trash',settings:'Team & API',preferences:'Settings',publish:'Publish'};

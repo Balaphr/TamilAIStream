@@ -790,3 +790,31 @@ body{color:var(--text,#f8f3f2)}
   .qr-card{flex-direction:column;text-align:center}
   .checkout-steps li b{display:none}
 }
+
+/* ===== Mobile navigation drawer (prominent vertical menu) ===== */
+.mobile-drawer-root{display:none}
+.mobile-drawer{position:absolute;top:0;left:0;right:0;background:#140e16;transform:translateY(-106%);transition:transform .34s cubic-bezier(.2,.75,.2,1);will-change:transform;z-index:1}
+.mobile-drawer.open{transform:translateY(0)}
+.mobile-drawer-brand{padding:70px 18px 8px}
+.mobile-drawer-brand .brand{margin:0 0 10px}
+.mobile-drawer-brand .brand-mark{width:34px;height:34px;border-radius:10px}
+.mobile-drawer-brand .brand-word b{font:700 19px/1 Outfit,sans-serif;letter-spacing:-.8px}
+.mobile-drawer-brand .brand-word em{font:600 11px/1 Outfit,sans-serif;color:var(--accent);font-style:normal}
+.mobile-drawer-brand .brand-word small{display:none}
+.mobile-drawer-link{display:flex;align-items:center;gap:15px;width:100%;padding:17px 18px;border:0;background:transparent;color:#cfc6d0;text-align:left;font:600 15px 'DM Sans',sans-serif;border-radius:12px;min-height:50px}
+.mobile-drawer-link svg{width:23px;height:23px;stroke-width:1.7;color:var(--accent)}
+.mobile-drawer-link span{font-size:15px;letter-spacing:.1px}
+.mobile-drawer-link:hover,.mobile-drawer-link.active{background:#241a22;color:#fff}
+.mobile-drawer-link.active svg{color:var(--accent)}
+.mobile-drawer-plans{margin-top:6px}
+.mobile-drawer-scrim{position:absolute;inset:0;background:rgba(4,2,8,.6);opacity:0;visibility:hidden;transition:opacity .3s ease,visibility .3s ease;z-index:0}
+.mobile-drawer-scrim.open{opacity:1;visibility:visible}
+.mobile-drawer-open{position:absolute;top:14px;right:14px;z-index:2;width:44px;height:44px;border-radius:13px;border:1px solid var(--line);background:#1c151f;color:#fff;display:none;align-items:center;justify-content:center;box-shadow:0 14px 34px rgba(0,0,0,.5);transition:transform .2s,background .2s}
+.mobile-drawer-open:hover{background:#2a2030}
+.mobile-drawer-open svg{width:21px;height:21px}
+@media(max-width:820px){
+  .mobile-drawer-root{display:block}
+  .mobile-drawer-open{display:flex}
+}
+
+

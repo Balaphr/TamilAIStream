@@ -195,7 +195,7 @@ function render(){
  imageFallback($('#sections')); updatePlayerUI(); motionPass();
 }
 function setView(view,category='All'){
- state.view=view;state.category=category;state.limit=18;state.query='';$('#search').value='';render();window.scrollTo({top:0,behavior:'smooth'});
+ state.view=view;state.category=category;state.limit=18;state.query='';memory.set('tamilai-view',view);render();window.scrollTo({top:0,behavior:'smooth'});
 }
 function toggleFavorite(id){
  if(favorites.has(id))favorites.delete(id);else favorites.add(id);
@@ -338,7 +338,9 @@ let searchTimer;
 $('#search').addEventListener('input',e=>{clearTimeout(searchTimer);const q=e.target.value;searchTimer=setTimeout(()=>{state.query=q;state.category='All';state.limit=18;render()},100)});
 document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();$('#search').focus()}if(e.code==='Space'&&!/INPUT|TEXTAREA|SELECT|BUTTON/.test(document.activeElement.tagName)&&current()){e.preventDefault();togglePlay()}});
 document.addEventListener('click',e=>{
- const view=e.target.closest('[data-view]');if(view){setView(view.dataset.view);return}
+ const view=e.target.closest('[data-view]');if(view){setView(view.dataset.view);closeMobileDrawer();return}
+ const scrim=e.target.closest('.mobile-drawer-scrim');if(scrim){closeMobileDrawer();return}
+ const drawer=e.target.closest('#mobile-drawer');if(drawer&&!e.target.closest('[data-view]')&&!e.target.closest('[data-open-plans]'))closeMobileDrawer();
  const mood=e.target.closest('[data-mood]');if(mood){setView('radio',mood.dataset.mood);return}
  const play=e.target.closest('[data-play]');if(play){const id=play.dataset.play;if(id===state.currentId&&current())togglePlay();else playItem(id);return}
  const fav=e.target.closest('[data-favorite]');if(fav){toggleFavorite(fav.dataset.favorite);return}
@@ -1907,8 +1909,29 @@ function celebrate(){
   },7200);
 }
 
+/* ---------- mobile navigation drawer ---------- */
+function openMobileDrawer(){
+  const drawer=$('#mobile-drawer');
+  const scrim=$('#mobile-drawer-scrim');
+  if(drawer)drawer.classList.add('open');
+  if(scrim)scrim.classList.add('open');
+  const btn=$('#mobile-drawer-open');
+  if(btn){btn.setAttribute('aria-expanded','true');btn.classList.add('is-open')}
+}
+function closeMobileDrawer(){
+  const drawer=$('#mobile-drawer');
+  const scrim=$('#mobile-drawer-scrim');
+  if(drawer)drawer.classList.remove('open');
+  if(scrim)scrim.classList.remove('open');
+  const btn=$('#mobile-drawer-open');
+  if(btn){btn.setAttribute('aria-expanded','false');btn.classList.remove('is-open')}
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){const drawer=$('#mobile-drawer');if(drawer&&drawer.classList.contains('open'))closeMobileDrawer()}});
+
 /* ---------- extra activity tracking: search, chat, page view, queue ---------- */
 async function boot(){
+ const savedView=memory.get('tamilai-view','discover');
+ if(typeof savedView==='string'&&savedView)state.view=savedView;
  runSplash();
  document.querySelectorAll('[data-set-tab]').forEach(b=>{if(!b.dataset.bound){b.dataset.bound='1'}});
  try{await hydrateDownloads()}catch{}

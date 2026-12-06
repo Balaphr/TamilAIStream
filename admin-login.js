@@ -210,7 +210,8 @@ verifyBtn?.addEventListener('click', async () => {
             }, true, false);
         }
 
-        showToast('Login successful! Redirecting...', 'success');
+        const adminDisplayName = String(sessionData.displayName || username || 'Admin').trim() || String(sessionData.email || username || 'Admin').split('@')[0] || 'Admin';
+        showToast(`Welcome, ${adminDisplayName}! You're signed in to the studio.`, 'success');
 
         // Redirect to admin dashboard
         setTimeout(() => {
