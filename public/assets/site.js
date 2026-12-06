@@ -11,6 +11,7 @@ const access={role:'guest',loggedIn:false,admin:false,plan:'free',planTitle:'Fre
 let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adRunning=false,adTimerId=null,nagTimerId=null,nagHideId=null,fsOpen=false,authMode='login';
 const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, toastTimer=null;
 const fallback='/assets/fallback-cover.jpg';
+const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
 const reduceMotion=()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const animatedCards=new Set(), animatedSections=new Set();
 function flyIn(el,index){if(!el||reduceMotion()||!el.animate)return;try{el.animate([{opacity:0,transform:'translate3d(-30px,14px,0) rotateY(9deg) scale(.955)'},{opacity:1,transform:'translate3d(0,0,0) rotateY(0deg) scale(1)'}],{duration:540,delay:Math.min(index,16)*42,easing:'cubic-bezier(.22,.75,.25,1)',fill:'backwards'})}catch{}}
@@ -336,6 +337,7 @@ async function fetchSite(isUpdate=false){
    ------------------------------------------------------------------ */
 function applyAccess(data){
   Object.assign(access, data.access||{});
+  plans = Array.isArray(data.plans)?data.plans:[];
   // Sync with Auth state so admin/logged-in status reflects on the main site.
   // Without this, access.loggedIn stays false even when Auth says the user
   // (especially admin) is authenticated, causing the account chip to show "Sign in".
@@ -362,6 +364,17 @@ function applyAccess(data){
         access.user = adminUser;
         // Admin gets full permissions
         access.perms = { plans: true, account: true, lyrics: true, fs: true };
+        access.ads = false;
+        access.fast = true;
+        access.freeMode = false;
+        access.lyrics = true;
+        const savedAdminPlan=localStorage.getItem(ADMIN_PLAN_KEY);
+        const adminPlan=plans.find(plan=>plan.id===savedAdminPlan);
+        if(adminPlan){
+          access.plan=adminPlan.id;
+          access.planTitle=adminPlan.title;
+          access.expiresAt=null;
+        }
       } else if (Auth.isAuthenticated()) {
         const u = Auth.currentUser() || {};
         if (!u.isGuest) {
@@ -377,7 +390,6 @@ function applyAccess(data){
     }
   } catch (e) { /* ignore */ }
   if(!access.perms) access.perms={};
-  plans = Array.isArray(data.plans)?data.plans:[];
   updateAccountChip();
   paintAvatar();
   renderPlanGrid();
@@ -451,11 +463,11 @@ function renderPlanGrid(){
       <p class="plan-price">${esc(site.settings?.paySymbol||'₹')}${esc(p.price)}<small>/month</small></p>
       <p class="plan-tag">${esc(p.tagline||'')}</p>
       <ul class="plan-features">${(p.features||[]).map(f=>`<li>${esc(f)}</li>`).join('')}</ul>
-      <button class="button-primary plan-cta ${isAdmin?'is-admin-activate':''} data-plan="${esc(p.id)}" ${isAdmin?'':(current?'disabled':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe'))}>${isAdmin?'Activate':current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
+      <button class="button-primary plan-cta ${access.admin?'is-admin-activate':''}" data-plan="${esc(p.id)}" ${access.admin?'':(current?'disabled':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe'))}>${access.admin?'Activate':current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
     </article>`;
   }).join('');
   const note=$('#billing-note');
-  if(note)note.innerHTML=access.loggedIn?`Signed in as <b>${esc(access.user?.email||'')}</b> · ${access.plan==='free'?'Free plan':`${esc(access.planTitle)} plan`}${access.expiresAt?` · renews ${esc(new Date(access.expiresAt).toLocaleDateString())}`:''} · <button type="button" class="link-button" data-open-settings>Manage account</button><br><small>Every payment goes through the secure checkout: billing details, UPI QR or card, then a one-time code. Nothing activates until that code is verified.</small>`:(paypalReady()?'Sign in to subscribe with PayPal — you can cancel any time from your account.':'Sign in to subscribe. Plans are activated only after billing details, payment and a one-time code.');
+  if(note)note.innerHTML=access.admin?'Admin access is unlimited. Selecting a plan updates the Admin account immediately without payment.':access.loggedIn?`Signed in as <b>${esc(access.user?.email||'')}</b> · ${access.plan==='free'?'Free plan':`${esc(access.planTitle)} plan`}${access.expiresAt?` · renews ${esc(new Date(access.expiresAt).toLocaleDateString())}`:''} · <button type="button" class="link-button" data-open-settings>Manage account</button><br><small>Every payment goes through the secure checkout: billing details, UPI QR or card, then a one-time code. Nothing activates until that code is verified.</small>`:(paypalReady()?'Sign in to subscribe with PayPal — you can cancel any time from your account.':'Sign in to subscribe. Plans are activated only after billing details, payment and a one-time code.');
 }
 function openPlans(){
   renderPlanGrid();
@@ -466,15 +478,34 @@ function openPlans(){
 async function subscribe(planId){
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   if(access.admin){
-    // Admin gets immediate activation without payment
-    startCheckout(planId);
-    const planName = planId===499 ? '₹499' : planId===199 ? '₹199' : '₹99';
-    toast(`Plan ${planName} activated for Admin`);
-    await fetchSite();
+    activateAdminPlan(planId);
     return;
   }
   if(paypalReady()){paypalSubscribe(planId);return}
   startCheckout(planId);
+}
+function activateAdminPlan(planId){
+  const plan=plans.find(item=>item.id===String(planId));
+  if(!plan){toast('That plan is unavailable. Refresh and try again.');return}
+  try{localStorage.setItem(ADMIN_PLAN_KEY,plan.id)}catch{}
+  access.admin=true;
+  access.loggedIn=true;
+  access.plan=plan.id;
+  access.planTitle=plan.title;
+  access.expiresAt=null;
+  access.ads=false;
+  access.fast=true;
+  access.lyrics=true;
+  access.freeMode=false;
+  renderPlanGrid();
+  renderFsPlans();
+  updateAccountChip();
+  updateFsPlanBadge();
+  updateFsLyrics();
+  paintSettingsAccount();
+  paintSettingsPlan();
+  if($('#plans-dialog').open)$('#plans-dialog').close();
+  toast(`Plan ${money(plan.price)} activated for Admin with unlimited access.`);
 }
 async function signOut(){
   try{await fetch('/api/user/logout',{method:'POST',headers:{'X-CSRF-Token':userCsrf},cache:'no-store'})}catch{}
@@ -629,7 +660,7 @@ function closeFs(){
 /* ---------- wiring ---------- */
 document.addEventListener('click',event=>{
   const plan=event.target.closest('[data-plan]');
-  if(plan){paypalReady()?paypalSubscribe(plan.dataset.plan):subscribe(plan.dataset.plan);return}
+  if(plan){access.admin?subscribe(plan.dataset.plan):paypalReady()?paypalSubscribe(plan.dataset.plan):subscribe(plan.dataset.plan);return}
   if(event.target.closest('[data-open-plans]')){openPlans();return}
 });
 document.addEventListener('change',event=>{
@@ -1275,11 +1306,7 @@ function paypalReady(){
 async function paypalSubscribe(planId){
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   if(access.admin){
-    // Admin gets immediate activation without payment
-    startCheckout(planId);
-    const planName = planId===499 ? '₹499' : planId===199 ? '₹199' : '₹99';
-    toast(`Plan ${planName} activated for Admin`);
-    await fetchSite();
+    activateAdminPlan(planId);
     return;
   }
   const buttons=[...document.querySelectorAll('.plan-cta')];
@@ -1504,11 +1531,7 @@ function setPayMethod(method){
 async function startCheckout(planId){
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   if(access.admin){
-    // Admin gets immediate activation without payment
-    startCheckout(planId); // This will re-run but with admin flag, should be ok
-    const planName = planId===499 ? '₹499' : planId===199 ? '₹199' : '₹99';
-    toast(`Plan ${planName} activated for Admin`);
-    await fetchSite();
+    activateAdminPlan(planId);
     return;
   }
   const plan=(plans||[]).find(p=>p.id===planId);

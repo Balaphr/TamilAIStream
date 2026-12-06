@@ -86,6 +86,20 @@
             ...songs.map((item, index) => asSiteItem(item, 'song', index, featuredIds, hasExplicitFeatured))
         ].filter(Boolean);
         const savedSettings = global.DataStore?.getSiteSettings?.() || {};
+        const plans = [
+            { id: '99', key: 'plan99', title: 'Starter', tagline: 'Everything Tamil, ad-supported', features: ['All live FM stations', 'Limited song library', 'Standard stream start', 'Ad-supported'] },
+            { id: '199', key: 'plan199', title: 'Plus', tagline: 'Unlimited songs, faster start', features: ['All live FM stations', 'Unlimited songs', 'Faster start, no pre-roll ads', 'Ad-supported'] },
+            { id: '499', key: 'plan499', title: 'Pro', tagline: 'Everything unlimited, completely ad-free', features: ['Everything unlimited', 'Completely ad-free', 'Song lyrics & full player', 'All offers and early access'] }
+        ].map(plan => ({
+            id: plan.id,
+            title: savedSettings[`${plan.key}Title`] || plan.title,
+            price: Number(savedSettings[`${plan.key}Price`] ?? plan.id),
+            tagline: savedSettings[`${plan.key}Tagline`] || plan.tagline,
+            features: String(savedSettings[`${plan.key}Features`] || plan.features.join('\n'))
+                .split(/\r?\n/)
+                .map(feature => feature.trim())
+                .filter(Boolean)
+        }));
 
         return {
             settings: {
@@ -133,7 +147,7 @@
             directors: Array.isArray(savedSettings.directors) ? savedSettings.directors : [],
             customSections: Array.isArray(savedSettings.customSections) ? savedSettings.customSections : [],
             faq: Array.isArray(savedSettings.faq) ? savedSettings.faq : [],
-            plans: [],
+            plans,
             access: {
                 role: 'guest',
                 loggedIn: false,
