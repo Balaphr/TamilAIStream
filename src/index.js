@@ -298,6 +298,75 @@ async function handleUserDataLoad(request, env) {
   }
 }
 
+/** Plans the admin account may activate without going through payment. */
+const ADMIN_ACTIVATABLE_PLANS = ['99', '199', '499'];
+const ADMIN_SUBSCRIPTION_KEY = 'admin-subscription.json';
+
+async function readAdminSubscription(env) {
+  try {
+    if (!env.MEDIA_BUCKET) return null;
+    const obj = await env.MEDIA_BUCKET.get(ADMIN_SUBSCRIPTION_KEY);
+    return obj ? JSON.parse(await obj.text()) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Reports the caller's admin subscription state.
+ * A missing or invalid token reports admin:false instead of erroring so the
+ * site simply falls back to the normal guest/member state.
+ */
+async function handleAdminSubscriptionStatus(request, env) {
+  const auth = await requireAdminAuth(request, env);
+  if (!auth.authorized) return json({ success: true, admin: false, planId: null, activatedAt: null });
+  const record = await readAdminSubscription(env);
+  return json({
+    success: true,
+    admin: true,
+    planId: record && record.planId ? String(record.planId) : null,
+    activatedAt: record && record.activatedAt ? record.activatedAt : null,
+  });
+}
+
+/**
+ * Activates a subscription plan for the admin account with no payment step.
+ * Only a cryptographically verified admin session may call this; everyone
+ * else receives 401 and keeps the regular checkout flow.
+ */
+async function handleAdminSubscriptionActivate(request, env) {
+  const auth = await requireAdminAuth(request, env);
+  if (!auth.authorized) return json({ error: auth.error || 'Admin authentication required' }, 401);
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch (e) {
+    return json({ error: 'Invalid payload' }, 400);
+  }
+
+  const planId = String((body && body.planId) || '').trim();
+  if (!ADMIN_ACTIVATABLE_PLANS.includes(planId)) {
+    return json({ error: 'That plan cannot be activated without payment.' }, 400);
+  }
+
+  const activatedAt = new Date().toISOString();
+  const record = {
+    planId,
+    activatedAt,
+    activatedBy: (auth.admin && (auth.admin.email || auth.admin.sub)) || 'admin',
+  };
+
+  if (env.MEDIA_BUCKET) {
+    await env.MEDIA_BUCKET.put(ADMIN_SUBSCRIPTION_KEY, JSON.stringify(record), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+    });
+  }
+  await auditLog(env, 'admin_plan_activated', { planId }, null);
+
+  return json({ success: true, admin: true, planId, activatedAt });
+}
+
 /**
  * Verify admin credentials (step 1 of 2FA)
  * Returns a verification code on success
@@ -2563,6 +2632,16 @@ export default {
         const secure = url.protocol === 'https:' ? '; Secure' : '';
         response.headers.set('Set-Cookie', `admin_session_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict${secure}`);
         return response;
+      }
+
+      // Admin-only subscription activation. The plan grant is decided here, not
+      // in the browser: requireAdminAuth verifies the HMAC-signed session token,
+      // so a spoofed localStorage "admin" flag can never skip payment.
+      if (url.pathname === '/api/admin/subscription' && request.method === 'GET') {
+        return handleAdminSubscriptionStatus(request, env);
+      }
+      if (url.pathname === '/api/admin/subscription/activate' && request.method === 'POST') {
+        return handleAdminSubscriptionActivate(request, env);
       }
       if (url.pathname === '/api/site' && request.method === 'GET') {
         try {

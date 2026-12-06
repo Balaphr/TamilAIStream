@@ -12,6 +12,21 @@ let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adR
 const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, toastTimer=null;
 const fallback='/assets/fallback-cover.jpg';
 const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
+/* Currency symbol shown next to every price. The published settings shipped
+   with the UTF-8 rupee sign decoded as CP1252 ("â‚¹"), which is truthy and so
+   defeated the old `|| '₹'` fallbacks. Repair that (and any empty value) here
+   so pricing always renders the real Indian Rupee sign. */
+const RUPEE='\u20B9';
+function paySymbol(){
+  const raw=site.settings?.paySymbol;
+  const s=typeof raw==='string'?raw.trim():'';
+  if(!s)return RUPEE;
+  if(s===RUPEE)return RUPEE;
+  // Mojibake of U+20B9 (bytes E2 82 B9) read as CP1252: â‚¹ / â\x82¹ / Â¹.
+  if(/^(?:â|Ã|Â)/.test(s)&&/(?:¹|‚|\u0082|Â¹)/.test(s))return RUPEE;
+  if(String(site.settings?.payCurrency||'').toUpperCase()==='INR')return RUPEE;
+  return s;
+}
 const reduceMotion=()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const animatedCards=new Set(), animatedSections=new Set();
 function flyIn(el,index){if(!el||reduceMotion()||!el.animate)return;try{el.animate([{opacity:0,transform:'translate3d(-30px,14px,0) rotateY(9deg) scale(.955)'},{opacity:1,transform:'translate3d(0,0,0) rotateY(0deg) scale(1)'}],{duration:540,delay:Math.min(index,16)*42,easing:'cubic-bezier(.22,.75,.25,1)',fill:'backwards'})}catch{}}
@@ -89,7 +104,7 @@ function brand(){
  const sst=$('#sheet-search-title');if(sst)sst.textContent=s.searchSheetTitle||'Find your sound';
  const ssq=$('#sheet-search');if(ssq)ssq.placeholder=s.searchPlaceholder||'Search';
  const ain=$('#ai-input');if(ain)ain.placeholder=s.assistantPlaceholder||'Type a song…';
- const ap=$('#auth-price');if(ap)ap.textContent=(s.paySymbol||'₹')+(s.plan99Price??99);
+  const ap=$('#auth-price');if(ap)ap.textContent=paySymbol()+(s.plan99Price??99);
  const asub=$('#auth-sub');if(asub&&!access.loggedIn)asub.textContent=s.accountSubtitle||'Sign in to keep listening without limits.';
  const meta=$('#meta-description');if(meta)meta.setAttribute('content',s.metaDescription||'Listen to Tamil FM radio and songs.');
  const theme=$('#theme-color');if(theme)theme.setAttribute('content',s.themeColor||s.backgroundColor||'#100d14');
@@ -382,13 +397,18 @@ function applyAccess(data){
         access.fast = true;
         access.freeMode = false;
         access.lyrics = true;
-        const savedAdminPlan=localStorage.getItem(ADMIN_PLAN_KEY);
-        const adminPlan=plans.find(plan=>plan.id===savedAdminPlan);
-        if(adminPlan){
-          access.plan=adminPlan.id;
-          access.planTitle=adminPlan.title;
-          access.expiresAt=null;
+        // A cached plan is applied instantly only when a verifiable local
+        // session exists; confirmAdminPlan() then makes the backend agree.
+        if(adminToken()){
+          const savedAdminPlan=localStorage.getItem(ADMIN_PLAN_KEY);
+          const adminPlan=plans.find(plan=>plan.id===savedAdminPlan);
+          if(adminPlan){
+            access.plan=adminPlan.id;
+            access.planTitle=adminPlan.title;
+            access.expiresAt=null;
+          }
         }
+        confirmAdminPlan();
       } else if (Auth.isAuthenticated()) {
         const u = Auth.currentUser() || {};
         if (!u.isGuest) {
@@ -415,7 +435,7 @@ function applyAccess(data){
   checkStudio();
   paintSettingsAccount();
 }
-function money(n){return `${site.settings?.paySymbol||'₹'}${n}`}
+function money(n){return `${paySymbol()}${n}`}
 function isAdminAccount(){
   if(access.admin===true||window.Auth?.isAdmin?.()===true||window.AccessControl?.isAdmin?.()===true)return true;
   try{
@@ -482,7 +502,7 @@ function renderPlanGrid(){
     return `<article class="plan-card ${p.id==='499'?'is-popular':''} ${current?'is-current':''}">
       ${p.id==='499'?'<span class="plan-flag">BEST VALUE</span>':''}
       <h3>${esc(p.title)}</h3>
-      <p class="plan-price">${esc(site.settings?.paySymbol||'₹')}${esc(p.price)}<small>/month</small></p>
+      <p class="plan-price">${esc(paySymbol())}${esc(p.price)}<small>/month</small></p>
       <p class="plan-tag">${esc(p.tagline||'')}</p>
       <ul class="plan-features">${(p.features||[]).map(f=>`<li>${esc(f)}</li>`).join('')}</ul>
       <button class="button-primary plan-cta ${admin?'is-admin-activate':''}" data-plan="${esc(p.id)}" ${admin?'':(current?'disabled':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe'))}>${admin?'Activate':current?'Current plan':(access.loggedIn?(paypalReady()?'Subscribe with PayPal':'Subscribe now'):'Sign in to subscribe')}</button>
@@ -497,21 +517,29 @@ function openPlans(){
 }
 // A plan is never granted by a tap: the card opens the secure checkout
 // (billing details → UPI QR or card → one-time code → verified activation).
+// The admin shortcut is the one exception, and the server decides it below.
 async function subscribe(planId){
-  if(isAdminAccount()){
-    activateAdminPlan(planId);
-    return;
-  }
+  if(isAdminAccount()&&await activateAdminPlan(planId))return;
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   if(paypalReady()){paypalSubscribe(planId);return}
   startCheckout(planId);
 }
-function activateAdminPlan(planId){
+/* The signed admin session token issued by /api/admin/verify-code. Its
+   presence is only a local hint — the server re-verifies the signature. */
+function adminToken(){
+  try{
+    const s=JSON.parse(localStorage.getItem('adminSession')||'null');
+    if(s&&s.verified&&s.token&&s.expiry&&s.expiry>Date.now())return s.token;
+  }catch{}
+  return '';
+}
+function applyAdminPlan(planId){
   const plan=plans.find(item=>item.id===String(planId));
-  if(!plan){toast('That plan is unavailable. Refresh and try again.');return}
+  if(!plan)return false;
   try{localStorage.setItem(ADMIN_PLAN_KEY,plan.id)}catch{}
   access.admin=true;
   access.loggedIn=true;
+  access.role='admin';
   access.plan=plan.id;
   access.planTitle=plan.title;
   access.expiresAt=null;
@@ -519,15 +547,96 @@ function activateAdminPlan(planId){
   access.fast=true;
   access.lyrics=true;
   access.freeMode=false;
+  access.perms={plans:true,account:true,lyrics:true,fs:true};
   renderPlanGrid();
   renderFsPlans();
   updateAccountChip();
   updateFsPlanBadge();
   updateFsLyrics();
+  applyPermissions();
   paintSettingsAccount();
   paintSettingsPlan();
+  return true;
+}
+function clearAdminPlan(){
+  try{localStorage.removeItem(ADMIN_PLAN_KEY)}catch{}
+  if(access.plan==='free')return;
+  access.plan='free';
+  access.planTitle='Free';
+  access.expiresAt=null;
+  renderPlanGrid();
+  renderFsPlans();
+  updateAccountChip();
+  updateFsPlanBadge();
+  paintSettingsAccount();
+  paintSettingsPlan();
+}
+/* Asks the backend which plan this admin session actually holds. The server
+   is the source of truth, so a plan written straight into localStorage never
+   survives a reload unless /api/admin/subscription confirms it. */
+async function confirmAdminPlan(){
+  const token=adminToken();
+  const localPlan=(()=>{try{return localStorage.getItem(ADMIN_PLAN_KEY)}catch{return null}})();
+  if(!token){
+    if(localPlan)clearAdminPlan();
+    return;
+  }
+  let res;
+  try{
+    const r=await fetch('/api/admin/subscription',{headers:{'Authorization':'Bearer '+token},cache:'no-store'});
+    if(!r.ok)return;
+    res=await r.json();
+  }catch{return}
+  if(!res||res.admin!==true){
+    if(localPlan)clearAdminPlan();
+    return;
+  }
+  let planId=res.planId?String(res.planId):null;
+  if(!planId&&localPlan){
+    // Adopt an activation made before the server kept this record.
+    try{
+      const r=await fetch('/api/admin/subscription/activate',{
+        method:'POST',
+        headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
+        body:JSON.stringify({planId:localPlan}),
+        cache:'no-store'
+      });
+      if(r.ok){
+        const data=await r.json().catch(()=>({}));
+        planId=data.planId?String(data.planId):null;
+      }
+    }catch{}
+  }
+  if(planId)applyAdminPlan(planId);
+  else if(localPlan)clearAdminPlan();
+}
+/* Grants the plan only after the server says yes. Returns true when the plan
+   was activated, false otherwise — callers fall through to the regular
+   payment flow on false, so only a verified Admin skips checkout. */
+async function activateAdminPlan(planId){
+  const plan=plans.find(item=>item.id===String(planId));
+  if(!plan){toast('That plan is unavailable. Refresh and try again.');return false}
+  const token=adminToken();
+  // Not a signed-in Admin: no toast, just let the normal flow take over.
+  if(!token)return false;
+  let data;
+  try{
+    const r=await fetch('/api/admin/subscription/activate',{
+      method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
+      body:JSON.stringify({planId:plan.id}),
+      cache:'no-store'
+    });
+    data=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(data.error||'The server refused this activation.');
+  }catch(err){
+    toast(err.message||'Activation failed. No plan was granted.');
+    return false;
+  }
+  if(!applyAdminPlan(data.planId||plan.id))return false;
   if($('#plans-dialog').open)$('#plans-dialog').close();
   toast(`Plan ${money(plan.price)} activated for Admin with unlimited access.`);
+  return true;
 }
 async function signOut(){
   try{await fetch('/api/user/logout',{method:'POST',headers:{'X-CSRF-Token':userCsrf},cache:'no-store'})}catch{}
@@ -1391,10 +1500,7 @@ function paypalReady(){
   return p.provider==='paypal'&&p.paypalReady;
 }
 async function paypalSubscribe(planId){
-  if(isAdminAccount()){
-    activateAdminPlan(planId);
-    return;
-  }
+  if(isAdminAccount()&&await activateAdminPlan(planId))return;
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   const buttons=[...document.querySelectorAll('.plan-cta')];
   buttons.forEach(b=>b.disabled=true);
@@ -1618,10 +1724,7 @@ function setPayMethod(method){
   coError('#method-error','');
 }
 async function startCheckout(planId){
-  if(isAdminAccount()){
-    activateAdminPlan(planId);
-    return;
-  }
+  if(isAdminAccount()&&await activateAdminPlan(planId))return;
   if(!access.loggedIn){openLogin();toast('Sign in first, then choose a plan.');return}
   const plan=(plans||[]).find(p=>p.id===planId);
   if($('#plans-dialog')?.open)$('#plans-dialog').close();

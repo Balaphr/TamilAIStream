@@ -2,6 +2,17 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const icon=name=>`<svg aria-hidden="true"><use href="/assets/icons.svg#${name}"></use></svg>`;
+/* Mirrors the site's rupee handling: the published settings once shipped the
+   UTF-8 rupee sign decoded as CP1252 ("â‚¹"), which is truthy and so beat the
+   `|| '₹'` fallbacks. Repair it, and always show ₹ for INR. */
+const paySymbol=s=>{
+  const raw=s?.paySymbol;
+  const v=typeof raw==='string'?raw.trim():'';
+  if(String(s?.payCurrency||'').toUpperCase()==='INR')return '\u20B9';
+  if(!v)return '\u20B9';
+  if(/^(?:â|Ã|Â)/.test(v)&&/(?:¹|‚|\u0082|Â¹)/.test(v))return '\u20B9';
+  return v;
+};
 let csrf='',draft=null,publishedRevision=0,dirty=false,username='',currentTab='overview',editId=null,toastTimer,defaultStorageProvider='r2',itemAudioUpload=null,itemCoverUpload=null;
 let lib={query:'',filter:'all',page:1,size:15};
 const fallback='/assets/fallback-cover.jpg';
@@ -852,9 +863,9 @@ async function renderSettings(){
           </label>
           <label class="field full">PayPal client ID<input id="pay-client" maxlength="200" value="${esc(pp.clientId||'')}" placeholder="AeA1QIZ…"></label>
           <label class="field full">PayPal secret<input id="pay-secret" type="password" maxlength="400" placeholder="${pp.secret&&pp.secret.set?`Saved (••••${esc(pp.secret.last4)}) — leave blank to keep`:'Paste your PayPal app secret'}"><small>Stored in data/payments.json (0600). Never sent to the browser.</small></label>
-          <label class="field">PayPal plan ID · ${esc(draft.settings.paySymbol||'₹')}${esc(draft.settings.plan99Price||'99')}<input id="pay-plan-99" maxlength="40" value="${esc((pp.planIds||{})['99']||'')}" placeholder="P-1234567890"></label>
-          <label class="field">PayPal plan ID · ${esc(draft.settings.paySymbol||'₹')}${esc(draft.settings.plan199Price||'199')}<input id="pay-plan-199" maxlength="40" value="${esc((pp.planIds||{})['199']||'')}" placeholder="P-1234567890"></label>
-          <label class="field">PayPal plan ID · ${esc(draft.settings.paySymbol||'₹')}${esc(draft.settings.plan499Price||'499')}<input id="pay-plan-499" maxlength="40" value="${esc((pp.planIds||{})['499']||'')}" placeholder="P-1234567890"></label>
+          <label class="field">PayPal plan ID · ${esc(paySymbol(draft.settings))}${esc(draft.settings.plan99Price||'99')}<input id="pay-plan-99" maxlength="40" value="${esc((pp.planIds||{})['99']||'')}" placeholder="P-1234567890"></label>
+          <label class="field">PayPal plan ID · ${esc(paySymbol(draft.settings))}${esc(draft.settings.plan199Price||'199')}<input id="pay-plan-199" maxlength="40" value="${esc((pp.planIds||{})['199']||'')}" placeholder="P-1234567890"></label>
+          <label class="field">PayPal plan ID · ${esc(paySymbol(draft.settings))}${esc(draft.settings.plan499Price||'499')}<input id="pay-plan-499" maxlength="40" value="${esc((pp.planIds||{})['499']||'')}" placeholder="P-1234567890"></label>
           <label class="field">Return path<input id="pay-return" maxlength="120" value="${esc(pp.returnPath||'/account')}"><small>Where PayPal sends listeners after paying.</small></label>
           <label class="field full">Custom gateway verify URL<input id="pay-verify" maxlength="500" value="${esc(cu.verifyUrl||'')}" placeholder="https://your-api.example/verify"><small>Your endpoint receives <code>{reference, planId, amount, currency}</code> and answers <code>{"paid":true}</code>.</small></label>
           <label class="field full">Custom gateway API key<input id="pay-apikey" type="password" maxlength="400" placeholder="${cu.apiKey&&cu.apiKey.set?`Saved (••••${esc(cu.apiKey.last4)})`:'Optional — sent as X-Api-Key'}"></label>
