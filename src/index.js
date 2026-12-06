@@ -778,15 +778,41 @@ async function ownStorageRequest(apiKey, path, init = {}, env) {
   return fetch(`${ownStorageBaseUrl(env)}${path}`, { ...init, headers, redirect: 'manual' });
 }
 
+const OWN_STORAGE_OFFLINE_CAUSES = {
+  521: 'its web server is down',
+  522: 'it timed out responding',
+  523: 'it is unreachable',
+  524: 'it took too long to respond',
+  525: 'its SSL handshake failed',
+  526: 'its SSL certificate is invalid',
+  530: 'Cloudflare could not reach its origin server (error 1033)',
+};
+
+function ownStorageOfflineCause(status) {
+  return OWN_STORAGE_OFFLINE_CAUSES[status] || '';
+}
+
+// Turns upstream outages into a message that cannot be mistaken for a bad API key.
+function ownStorageStatusHint(status) {
+  const cause = ownStorageOfflineCause(status);
+  if (cause) return `Own Storage is unreachable (HTTP ${status}) because ${cause}. This is a service outage, not an API key problem.`;
+  if (status >= 500) return `Own Storage is temporarily unavailable (HTTP ${status}). This is a server problem, not an API key problem.`;
+  if (status === 429) return `Own Storage rate-limited the request (HTTP 429). Wait a moment, then try again.`;
+  return '';
+}
+
 function ownStorageHttpError(response, action) {
   if (response.status === 401 || response.status === 403) {
     const error = new Error('Own Storage rejected the API key. Save and test a valid key in Builder settings.');
     error.status = response.status;
     return error;
   }
-  const error = response.status === 404
-    ? new Error(`Own Storage could not find the file to ${action}.`)
-    : new Error(`Own Storage ${action} failed (HTTP ${response.status}).`);
+  const hint = ownStorageStatusHint(response.status);
+  const message = hint
+    || (response.status === 404
+      ? `Own Storage could not find the file to ${action}.`
+      : `Own Storage ${action} failed (HTTP ${response.status}).`);
+  const error = new Error(message);
   error.status = response.status;
   return error;
 }
@@ -909,7 +935,11 @@ async function checkOwnStorageHealth(env) {
     storage,
     baseUrl,
     checkedAt,
-    error: response.ok ? 'Own Storage returned an unexpected health response.' : `Own Storage health check failed (HTTP ${response.status}).`,
+    error: response.ok
+      ? 'Own Storage returned an unexpected health response.'
+      : ownStorageOfflineCause(response.status)
+        ? `Own Storage is unreachable (HTTP ${response.status}) because ${ownStorageOfflineCause(response.status)}.`
+        : `Own Storage health check failed (HTTP ${response.status}).`,
   };
 }
 

@@ -22,6 +22,12 @@ Open `/builder` (or `/builder.html`) and sign in with the existing administrator
 - The Builder therefore reports storage usage as unavailable and can manage Own Storage media attached to Builder items plus files returned by its Trash endpoint. When an Own Storage file is moved to provider Trash outside the Builder, known Builder references are reconciled on Builder load or Trash refresh; there is no webhook for immediate updates, and permanent deletion made directly in the service cannot be detected without an active-file listing. R2 reconciliation remains unchanged.
 - Upload and Trash response fields are validated against the response shapes the Worker recognizes. If the service returns a different undocumented shape, the Builder shows an error rather than falling back to R2. Unknown upload categories are retried against the legacy `audio` / `images` value first.
 
+## Troubleshooting connection errors
+
+- **HTTP 401 / 403** — the API key was rejected. Save and test a different key.
+- **HTTP 530 (Cloudflare error 1033), 521–526, or any other 5xx** — the Own Storage origin server is offline or its Cloudflare Tunnel is not running. This is a service outage, not an API key problem: the key is not stored, and the message says so explicitly. Check the `cloudflared` tunnel / origin host for `tamil-storage.tamilai.stream` before re-entering a key. `GET /api/admin/own-storage/health` reports the same cause without needing a key.
+- **HTTP 429** — rate limited; wait and retry.
+
 ## Storage dashboard
 
 **Settings → Storage dashboard** shows live status reported by the Worker:

@@ -853,3 +853,54 @@ test('R2 uploads are recorded in the media ledger with the semantic category', a
   assert.equal(ledger.records[0].upload_status, 'complete');
   assert.equal(ledger.records[0].file_size, 11);
 });
+
+test('Own Storage outage errors explain the outage instead of blaming the API key', async () => {
+  const { env, token } = await setup([]);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<html>error code: 1033</html>', { status: 530, headers: { 'content-type': 'text/html' } });
+  try {
+    const health = await request(env, '/api/admin/own-storage/health', 'GET', undefined, token);
+    assert.equal(health.response.status, 200);
+    assert.equal(health.data.ok, false);
+    assert.equal(health.data.reachable, true);
+    assert.match(health.data.error, /HTTP 530/);
+    assert.match(health.data.error, /origin server/i);
+
+    const connect = await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-outage-key-99' }, token);
+    assert.equal(connect.response.status, 502);
+    assert.match(connect.data.error, /HTTP 530/);
+    assert.match(connect.data.error, /service outage/i);
+    assert.match(connect.data.error, /not an API key problem/i);
+    assert.doesNotMatch(connect.data.error, /rejected the API key/i);
+
+    const status = await request(env, '/api/admin/own-storage/status', 'GET', undefined, token);
+    assert.equal(status.data.status, 'disconnected');
+    assert.equal(status.data.configured, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Own Storage outage errors also cover generic 5xx and rate limiting', async () => {
+  const { env, token } = await setup([]);
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response('boom', { status: 503 });
+    const unavailable = await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-503-key' }, token);
+    assert.equal(unavailable.response.status, 502);
+    assert.match(unavailable.data.error, /HTTP 503/);
+    assert.match(unavailable.data.error, /server problem, not an API key problem/i);
+
+    globalThis.fetch = async () => new Response('slow down', { status: 429 });
+    const limited = await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-429-key' }, token);
+    assert.match(limited.data.error, /rate-limited/i);
+    assert.match(limited.data.error, /HTTP 429/);
+
+    globalThis.fetch = async () => new Response('nope', { status: 401 });
+    const rejected = await request(env, '/api/admin/own-storage/connect', 'POST', { apiKey: 'own-storage-401-key' }, token);
+    assert.equal(rejected.response.status, 401);
+    assert.match(rejected.data.error, /rejected the API key/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
