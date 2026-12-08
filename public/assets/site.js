@@ -9,7 +9,7 @@ let site = {settings:{},items:[]};
 const state = {view:'discover',category:'All',query:'',limit:18,currentId:null,playing:false,loading:false,shuffle:false,repeat:false,muted:false};
 const access={role:'guest',loggedIn:false,admin:false,plan:'free',planTitle:'Free',ads:false,fast:false,lyrics:false,songLimit:5,songTotal:0,lockedSongs:0,previewSeconds:30,nagSeconds:10,user:null};
 let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adRunning=false,adTimerId=null,nagTimerId=null,nagHideId=null,fsOpen=false,fsSeeking=false,authMode='login';
-const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, toastTimer=null, activeStreamUrl='';
+const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, loadingUiTimer=null, loadingPending=false, toastTimer=null, activeStreamUrl='', resumePosition=0, resumeId='', interrupted=false;
 const fallback='/assets/fallback-cover.jpg';
 const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
 /* Currency symbol shown next to every price. The published settings shipped
@@ -226,7 +226,8 @@ function updatePlayerUI(){
  const seekable=!!item&&item.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;
  $('#seek').disabled=!seekable;$('#elapsed').textContent=seekable?fmt(audio.currentTime):'0:00';$('#duration').textContent=seekable?fmt(audio.duration):(item?.mediaType==='song'?'--:--':(site.settings.playerLiveTimeLabel||'LIVE'));
  if(seekable)$('#seek').value=Math.round(audio.currentTime/audio.duration*1000); else $('#seek').value=0;
- $$('.station-card').forEach(el=>{const id=el.dataset.cardId,yes=id===state.currentId&&playing,btn=el.querySelector('[data-play]'); el.classList.toggle('is-playing',yes); el.classList.toggle('is-current',id===state.currentId); if(btn){btn.setAttribute('aria-label',`${yes?'Pause':'Play'} ${site.items.find(x=>x.id===id)?.name||''}`);el.querySelector('.card-play').innerHTML=icon(yes?'pause':'play')}});
+ const itemNames=new Map(site.items.map(x=>[x.id,x.name]));
+ $$('.station-card').forEach(el=>{const id=el.dataset.cardId,yes=id===state.currentId&&playing,btn=el.querySelector('[data-play]'); el.classList.toggle('is-playing',yes); el.classList.toggle('is-current',id===state.currentId); if(btn){btn.setAttribute('aria-label',`${yes?'Pause':'Play'} ${itemNames.get(id)||''}`);el.querySelector('.card-play').innerHTML=icon(yes?'pause':'play')}});
  syncFs();
  if('mediaSession'in navigator){
   try{navigator.mediaSession.playbackState=playing?'playing':'paused'}catch{}
@@ -249,15 +250,56 @@ function updatePlayerUI(){
  updateDocumentTitle();
 }
 function startLoading(){
- clearTimeout(loadingTimer);state.loading=true;updatePlayerUI();
- loadingTimer=setTimeout(()=>{if(state.loading){state.loading=false;audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();updatePlayerUI();toast('This station is taking too long. Try again or choose another.')}},20000);
+ clearTimeout(loadingTimer);clearTimeout(loadingUiTimer);
+ loadingPending=true;
+ // Playback is usually ready within a few hundred milliseconds, so the
+ // 'Connecting...' badge is only surfaced when it genuinely takes longer.
+ loadingUiTimer=setTimeout(()=>{if(loadingPending&&!state.playing){state.loading=true;updatePlayerUI()}},500);
+ loadingTimer=setTimeout(()=>{
+   if(!loadingPending||state.playing)return;
+   loadingPending=false;state.loading=false;
+   audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();updatePlayerUI();
+   toast('This station is taking too long. Try again or choose another.');
+ },20000);
+ updatePlayerUI();
 }
-function stopLoading(){clearTimeout(loadingTimer);state.loading=false}
+function stopLoading(){clearTimeout(loadingTimer);clearTimeout(loadingUiTimer);loadingPending=false;state.loading=false}
+const isLoading=()=>loadingPending;
 function loadHls(){
  if(window.Hls)return Promise.resolve(window.Hls);
  if(hlsPromise)return hlsPromise;
  hlsPromise=new Promise((resolve,reject)=>{const el=document.createElement('script');el.src='/assets/hls.min.js';el.onload=()=>resolve(window.Hls);el.onerror=()=>{hlsPromise=null;reject(new Error('HLS player failed to load'))};document.head.appendChild(el)});
  return hlsPromise;
+}
+/* The first tap on a station also pays for DNS + TLS against a host the
+   page has never talked to. Warming the two most likely origins after the
+   page settles moves that cost out of the playback path. */
+function warmStreamOrigin(){
+  const origins=[];
+  const consider=x=>{
+    if(!x||!x.streamUrl||origins.length>=2)return;
+    let o='';try{o=new URL(x.streamUrl,location.href).origin}catch{return}
+    if(!o||o===location.origin||origins.includes(o))return;
+    origins.push(o);
+  };
+  consider(site.items.find(x=>x.mediaType==='song'));
+  consider(site.items.find(x=>x.mediaType==='radio'));
+  consider(site.items[0]);
+  const have=[...document.querySelectorAll('link[rel="preconnect"]')].map(l=>l.href);
+  for(const o of origins){
+    if(have.includes(o))continue;
+    const link=document.createElement('link');link.rel='preconnect';link.href=o;
+    document.head.appendChild(link);
+  }
+}
+/* hls.js is about 600 KB. Downloading it on the first tap costs seconds of
+   start delay, so it is warmed once the page is idle instead. */
+function warmHls(){
+ if(window.Hls||hlsPromise)return;
+ if(audio.canPlayType('application/vnd.apple.mpegurl'))return;
+ if(!site.items.some(x=>x.format==='hls'))return;
+ const go=()=>{if(!window.Hls&&!hlsPromise)loadHls().catch(()=>{})};
+ if('requestIdleCallback'in window)requestIdleCallback(go,{timeout:6000});else setTimeout(go,3500);
 }
 async function playItem(id,force=false,opts={}){
  const item=site.items.find(x=>x.id===id)||(downloads.has(id)?{id,name:downloads.get(id).name,mediaType:'song',category:'Saved offline',format:'direct',coverUrl:downloads.get(id).cover}:null);
@@ -265,6 +307,11 @@ async function playItem(id,force=false,opts={}){
  if(guestGateLocked&&!access.loggedIn){openLogin();toast('Your free preview has ended. Sign in to keep listening.');return}
  if(!force && id===state.currentId && !audio.paused){audio.pause();return}
  const generation=++playGeneration;
+ // Remember where this song was so a reload (network recovery, restart)
+ // continues from the same second instead of jumping back to 0:00.
+ if(id===state.currentId&&!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
+ else if(!(opts.resume&&resumeId===id))resumePosition=0;
+ resumeId=id;
  stopLoading();audio.pause();if(hls){hls.destroy();hls=null}
  const sameSource=!force && id===state.currentId && !audio.ended && activeStreamUrl===item.streamUrl;
  state.currentId=id;state.playing=false;startLoading();syncCards();
@@ -282,6 +329,12 @@ async function playItem(id,force=false,opts={}){
      if(local){audio.src=local;state.offlinePlayback=true;activeStreamUrl='blob:'+id}
      else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
    } else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
+   if(resumePosition>0&&resumeId===id&&!sameSource){
+     const target=resumePosition;
+     const seekBack=()=>{audio.removeEventListener('loadedmetadata',seekBack);try{if(Number.isFinite(audio.duration)&&audio.duration>target+0.5)audio.currentTime=target}catch{}};
+     if(audio.readyState>=1&&Number.isFinite(audio.duration)&&audio.duration>target+0.5){try{audio.currentTime=target}catch{}}
+     else audio.addEventListener('loadedmetadata',seekBack);
+   }
    await audio.play();
  } catch(err){if(generation!==playGeneration)return;stopLoading();state.playing=false;updatePlayerUI();toast('Unable to play this source. Try again or choose another.');}
 }
@@ -317,7 +370,7 @@ function nextTrack(direction=1){
  playItem(list[index].id,true);
 }
 audio.addEventListener('playing',()=>{stopLoading();state.playing=true;updatePlayerUI()});
-audio.addEventListener('pause',()=>{state.playing=false;updatePlayerUI()});
+audio.addEventListener('pause',()=>{if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI()});
 audio.addEventListener('waiting',()=>{if(state.currentId)startLoading()});
 audio.addEventListener('timeupdate',()=>{const yes=current()?.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;if(yes){$('#elapsed').textContent=fmt(audio.currentTime);$('#seek').value=Math.round(audio.currentTime/audio.duration*1000)}syncFsProgress()});
 audio.addEventListener('loadedmetadata',updatePlayerUI);
@@ -428,6 +481,7 @@ function applyAccess(data){
     }
   } catch (e) { /* ignore */ }
   if(!access.perms) access.perms={};
+  unlockAdminAccess();
   updateAccountChip();
   paintAvatar();
   renderPlanGrid();
@@ -442,10 +496,43 @@ function applyAccess(data){
 function money(n){return `${paySymbol()}${n}`}
 function isAdminAccount(){
   if(access.admin===true||window.Auth?.isAdmin?.()===true||window.AccessControl?.isAdmin?.()===true)return true;
+  // A verified Studio session counts as an Admin on its own, even before the
+  // Auth module has finished loading, so no subscription is ever required.
+  try{
+    const s=JSON.parse(localStorage.getItem('adminSession')||'null');
+    if(s&&s.verified&&s.token&&s.expiry&&s.expiry>Date.now())return true;
+  }catch{}
   try{
     const user=JSON.parse(localStorage.getItem('tamilAIStream_user')||'null');
     return user?.isAdmin===true||String(user?.role||'').trim().toLowerCase()==='admin';
   }catch{return false}
+}
+/* An Admin account never needs a subscription: the Studio session alone
+   unlocks lyrics and every gated control, with no payment involved. */
+function unlockAdminAccess(){
+  if(!isAdminAccount())return false;
+  access.admin=true;
+  access.loggedIn=true;
+  access.role='admin';
+  access.lyrics=true;
+  access.ads=false;
+  access.fast=true;
+  access.freeMode=false;
+  access.perms={...(access.perms||{}),plans:true,account:true,lyrics:true,fs:true,downloads:true,favourites:true,assistant:true,fullplayer:true,help:true};
+  if(!access.user){
+    try{
+      const a=JSON.parse(localStorage.getItem('adminSession')||'null');
+      if(a)access.user={name:a.displayName||a.name||'Admin',email:a.email||a.username||'',avatarUrl:a.photoURL||''};
+    }catch{}
+    if(!access.user){
+      try{
+        const u=JSON.parse(localStorage.getItem('tamilAIStream_user')||'null');
+        if(u)access.user={name:u.name||u.displayName||'Admin',email:u.email||'',avatarUrl:u.photoURL||u.avatarUrl||''};
+      }catch{}
+    }
+    if(!access.user)access.user={name:'Admin',email:'',avatarUrl:''};
+  }
+  return true;
 }
 function updateAccountChip(){
   const chip=$('#account-name');if(!chip)return;
@@ -734,9 +821,9 @@ function updateFsPlanBadge(){
 function updateFsLyrics(){
   const host=$('#fs-lyrics');if(!host)return;
   const item=current();
-  const lock=$('#fs-lyrics-lock');if(lock)lock.hidden=!!access.lyrics;
+  const lock=$('#fs-lyrics-lock');if(lock)lock.hidden=!!access.lyrics||isAdminAccount();
   if(!item){host.innerHTML='<p class="fs-empty">Play a song to see its lyrics.</p>';return}
-  if(!access.lyrics){host.innerHTML=`<div class="fs-locked"><p>${esc(site.settings?.lyricsLockedText||'Song lyrics are available on the ₹499 Pro plan.')}</p><button class="button-primary" data-open-plans>Upgrade to unlock lyrics</button></div>`;return}
+  if(!(access.lyrics||isAdminAccount())){host.innerHTML=`<div class="fs-locked"><p>${esc(site.settings?.lyricsLockedText||'Song lyrics are available on the ₹499 Pro plan.')}</p><button class="button-primary" data-open-plans>Upgrade to unlock lyrics</button></div>`;return}
   host.innerHTML=item.lyrics?`<div class="fs-lyrics-text">${esc(item.lyrics).replace(/\n/g,'<br>')}</div>`:'<p class="fs-empty">The studio has not added lyrics for this track yet.</p>';
 }
 function renderFsPlans(){
@@ -919,13 +1006,14 @@ function updateDocumentTitle(){
   document.title=item?`${state.playing?'▶ ':''}${item.name} · ${brand}`:(site.settings?.pageTitle||brand);
 }
 function syncCards(){
+  const itemNames=new Map(site.items.map(x=>[x.id,x.name]));
   const cards=document.querySelectorAll('.station-card');
   for(const el of cards){
     const id=el.dataset.cardId,yes=id===state.currentId&&state.playing;
     if(el.classList.contains('is-playing')===yes&&el.classList.contains('is-current')===(id===state.currentId))continue;
     el.classList.toggle('is-playing',yes);el.classList.toggle('is-current',id===state.currentId);
     const btn=el.querySelector('[data-play]'),face=el.querySelector('.card-play');
-    if(btn)btn.setAttribute('aria-label',`${yes?'Pause':'Play'} ${site.items.find(x=>x.id===id)?.name||''}`);
+    if(btn)btn.setAttribute('aria-label',`${yes?'Pause':'Play'} ${itemNames.get(id)||''}`);
     if(face)face.innerHTML=icon(yes?'pause':'play');
   }
   document.querySelectorAll('.movie-card').forEach(el=>el.classList.toggle('is-playing',el.dataset.movie&&state.movieQueue&&state.movieQueue.ids.includes(state.currentId)));
@@ -1092,7 +1180,8 @@ function releaseWakeLock(){try{wakeLock&&wakeLock.release()}catch{}wakeLock=null
 let reconnectAttempts=0,reconnectTimer=null;
 function scheduleReconnect(reason){
   if(!state.currentId)return;
-  if(!state.playing&&!state.loading)return;
+  if(!state.playing&&!loadingPending)return;
+  interrupted=true;
   if(reconnectAttempts>=3){toast('This station is offline for now. Try another one.');return}
   reconnectAttempts++;
   clearTimeout(reconnectTimer);
@@ -1100,15 +1189,43 @@ function scheduleReconnect(reason){
   reconnectTimer=setTimeout(()=>{
     if(!state.currentId)return;
     const item=current();if(!item)return;
-    if(!state.playing&&!state.loading)return;
-    if(item.format!=='hls'&&!audio.ended&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl){const p=audio.play();if(p&&typeof p.catch==='function')p.catch(()=>{});return}
-    playItem(item.id,true);
+    if(!state.playing&&!loadingPending)return;
+    if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
+    if(item.format!=='hls'&&!audio.ended&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl){const p=audio.play();if(p&&typeof p.catch==='function')p.catch(()=>playItem(item.id,true,{resume:true}));return}
+    playItem(item.id,true,{resume:true});
   },wait);
-  if(reason==='stalled')toast('Reconnecting to keep the music going…');
+  if(reason==='stalled'&&!document.hidden)toast('Reconnecting to keep the music going…');
 }
-audio.addEventListener('playing',()=>{reconnectAttempts=0});
+audio.addEventListener('playing',()=>{reconnectAttempts=0;interrupted=false});
 audio.addEventListener('stalled',()=>{if(state.playing)scheduleReconnect('stalled')});
 audio.addEventListener('error',()=>{if(state.currentId&&audio.currentSrc&&state.playing)scheduleReconnect('error')});
+
+/* Network recovery: the song and its position survive the outage and playback
+   continues on the exact second it stopped - no tap needed on reconnect. */
+function resumePlayback(){
+  if(!state.currentId)return;
+  const item=current();if(!item)return;
+  reconnectAttempts=0;clearTimeout(reconnectTimer);
+  if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
+  const sameSrc=item.format!=='hls'&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl;
+  if(sameSrc&&!audio.ended){
+    const p=audio.play();
+    if(p&&typeof p.catch==='function')p.catch(()=>playItem(item.id,true,{resume:true}));
+    return;
+  }
+  playItem(item.id,true,{resume:true});
+}
+window.addEventListener('online',()=>{
+  if(!state.currentId)return;
+  // Resume only when the player was actually interrupted. A song the listener
+  // paused on purpose stays paused when the connection comes back.
+  if(!(loadingPending||interrupted))return;
+  interrupted=false;
+  resumePlayback();
+});
+window.addEventListener('offline',()=>{
+  if(state.currentId&&state.playing){interrupted=true;resumePosition=audio.currentTime;toast('Connection lost - your song keeps its place and resumes on its own.')}
+});
 
 /* ---------- hidden tab = zero DOM work, audio keeps playing ---------- */
 let hiddenSince=0;
@@ -1542,6 +1659,7 @@ async function finishPaypalReturn(){
    Only signed-in accounts are restricted; guests keep the public surface.
    ========================================================================= */
 function permOn(key){
+  if(isAdminAccount()) return true;
   if(!access.loggedIn) return true;
   const p=access.perms||{};
   return p[key]!==false;
@@ -1939,6 +2057,8 @@ async function boot(){
  document.querySelectorAll('[data-set-tab]').forEach(b=>{if(!b.dataset.bound){b.dataset.bound='1'}});
  try{await hydrateDownloads()}catch{}
  await fetchSite();
+ warmStreamOrigin();
+ warmHls();
  startFeaturedRotation();
  paintAvatar();
  paintHelp();
@@ -1947,5 +2067,15 @@ async function boot(){
  finishPaypalReturn();
 }
 setInterval(()=>{if(!document.hidden)paintHelp()},120000);
+/* A Studio session can appear after the page has already painted (a login in
+   another tab, or a redirect from admin-login). Re-check so the unlock
+   always lands without a manual refresh. */
+function refreshAdminUnlock(){
+  if(!unlockAdminAccess())return false;
+  updateAccountChip();paintAvatar();updateFsPlanBadge();updateFsLyrics();applyPermissions();checkStudio();paintSettingsAccount();
+  return true;
+}
+window.addEventListener('focus',refreshAdminUnlock);
+window.addEventListener('storage',e=>{if(e.key==='adminSession'||e.key==='tamilAIStream_user')refreshAdminUnlock()});
 boot();
 window.addEventListener('tamilAIStream-content-synced',()=>fetchSite(true));
