@@ -496,15 +496,20 @@ function applyAccess(data){
 function money(n){return `${paySymbol()}${n}`}
 function isAdminAccount(){
   if(access.admin===true||window.Auth?.isAdmin?.()===true||window.AccessControl?.isAdmin?.()===true)return true;
-  // A verified Studio session counts as an Admin on its own, even before the
-  // Auth module has finished loading, so no subscription is ever required.
+  // The Studio signs in with an adminSession that only carries email +
+  // expiry (no signed API token), so an unexpired Studio/admin session is
+  // enough to recognise the admin account here. This only unlocks website
+  // content: the admin panel and the admin API still require the verified
+  // token checked by Auth.isAdmin() / getAdminToken().
   try{
     const s=JSON.parse(localStorage.getItem('adminSession')||'null');
-    if(s&&s.verified&&s.token&&s.expiry&&s.expiry>Date.now())return true;
+    if(s&&s.expiry&&s.expiry>Date.now()&&(s.email||s.username||s.verified===true))return true;
   }catch{}
+  // A regular sign-in with the Studio admin email is flagged by login.js.
   try{
     const user=JSON.parse(localStorage.getItem('tamilAIStream_user')||'null');
-    return user?.isAdmin===true||String(user?.role||'').trim().toLowerCase()==='admin';
+    if(!user)return false;
+    return user.isAdmin===true||user.siteAdmin===true||String(user.role||'').trim().toLowerCase()==='admin';
   }catch{return false}
 }
 /* An Admin account never needs a subscription: the Studio session alone

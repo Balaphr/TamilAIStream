@@ -483,6 +483,11 @@ DOM.loginForm?.addEventListener('submit', async function(e) {
         }
 
         const userData = { name: user.name, email: user.email, photoURL: user.photoURL || '', uid: user.uid };
+        // The Studio admin email is recognised by the website too, so that
+        // account unlocks lyrics and gated controls without a paid plan.
+        // siteAdmin never opens the admin panel: that still needs the signed
+        // adminSession token verified by Auth.isAdmin().
+        if (String(user.role || '').trim().toLowerCase() === 'admin' || user.isAdmin === true) userData.siteAdmin = true;
         Auth.createSession(userData, rememberMe, false);
         
         // Admin users must use admin-login.html for 2FA verification
