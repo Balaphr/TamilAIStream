@@ -60,7 +60,8 @@
             coverUrl: firstValue(item, ['coverUrl', 'thumbnail', 'albumCover', 'imageUrl', 'image']) || FALLBACK_COVER,
             featured: isFeatured,
             featuredRank: Number.isFinite(featureRank) ? featureRank : index,
-            inSection: item.inSection === true || Boolean(item.sectionId)
+            inSection: item.inSection === true || Boolean(item.sectionId),
+            lyrics: typeof item.lyrics === 'string' ? item.lyrics : (Array.isArray(item.lyrics) ? item.lyrics.join('\n') : '')
         };
     }
 

@@ -864,7 +864,7 @@ setInterval(()=>{
 function setFsTab(tab){
   document.querySelectorAll('.fs-tab').forEach(t=>t.classList.toggle('active',t.dataset.fsTab===tab));
   ['now','lyrics','plans'].forEach(id=>{const p=$(`#fs-panel-${id}`);if(p)p.hidden=id!==tab});
-  if(tab==='lyrics')updateFsLyrics();
+  if(tab==='lyrics'){updateFsLyrics();syncLyricsHighlight()}
 }
 function updateFsPlanBadge(){
   const badge=$('#fs-plan');if(!badge)return;
@@ -873,14 +873,80 @@ function updateFsPlanBadge(){
   else if(access.loggedIn){badge.textContent='FREE · UPGRADE';badge.className='fs-badge'}
   else{badge.textContent='GUEST · 30s PREVIEW';badge.className='fs-badge'}
 }
+let lyricLines=[],lyricTimed=false,lyricActive=-1,lyricSig=null;
+const LRC_LINE=/^\s*\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]\s*(.*)$/;
+function parseLyrics(text){
+  const raw=String(text||'').replace(/\r\n?/g,'\n').split('\n');
+  const lines=[];let timed=false;
+  for(const line of raw){
+    const m=LRC_LINE.exec(line);
+    if(m){timed=true;lines.push({t:Number(m[1])*60+Number(m[2])+(m[3]?Number('0.'+m[3]):0),text:(m[4]||'').trim()})}
+    else lines.push({t:null,text:line});
+  }
+  while(lines.length&&!lines[0].text&&lines[0].t==null)lines.shift();
+  while(lines.length&&!lines[lines.length-1].text&&lines[lines.length-1].t==null)lines.pop();
+  return {lines,timed};
+}
+function lyricTimes(){
+  const n=lyricLines.length;if(!n)return[];
+  const dur=Number.isFinite(audio.duration)&&audio.duration>0?audio.duration:0;
+  if(!lyricTimed)return dur>0?lyricLines.map((_,i)=>dur*i/n):[];
+  const out=new Array(n);let last=-1;
+  for(let i=0;i<n;i++){
+    const t=lyricLines[i].t;
+    if(t!=null){out[i]=t;last=i;continue}
+    if(last<0){out[i]=0;continue}
+    let next=-1;
+    for(let j=i+1;j<n;j++){if(lyricLines[j].t!=null){next=j;break}}
+    if(next>=0)out[i]=out[last]+(lyricLines[next].t-out[last])*((i-last)/(next-last));
+    else out[i]=out[last]+Math.max(1,dur>0?dur-out[last]:(n-last)*2)*((i-last)/(n-last));
+  }
+  return out;
+}
+function syncLyricsHighlight(){
+  const host=$('#fs-lyrics'),panel=$('#fs-panel-lyrics');
+  if(!host||!panel||panel.hidden||!lyricLines.length)return;
+  const times=lyricTimes();
+  if(!times.length){lyricActive=-1;return}
+  const now=Number(audio.currentTime)||0;
+  let idx=-1;
+  for(let i=0;i<times.length;i++){if(times[i]<=now+0.05)idx=i;else break}
+  if(idx===lyricActive)return;
+  lyricActive=idx;
+  const prev=host.querySelector('.fs-lyric-line.is-active');
+  if(prev)prev.classList.remove('is-active');
+  if(idx<0)return;
+  const line=host.querySelector('.fs-lyric-line[data-lyric="'+idx+'"]');
+  if(!line)return;
+  line.classList.add('is-active');
+  const top=line.offsetTop-host.clientHeight/2+line.offsetHeight/2;
+  const max=Math.max(0,host.scrollHeight-host.clientHeight);
+  const target=Math.max(0,Math.min(max,top));
+  if(reduceMotion())host.scrollTop=target;
+  else if(host.scrollTo)host.scrollTo({top:target,behavior:'smooth'});
+  else host.scrollTop=target;
+}
 function updateFsLyrics(){
   const host=$('#fs-lyrics');if(!host)return;
   const item=current();
   const lock=$('#fs-lyrics-lock');if(lock)lock.hidden=!!access.lyrics||isAdminAccount();
-  if(!item){host.innerHTML='<p class="fs-empty">Play a song to see its lyrics.</p>';return}
-  if(!(access.lyrics||isAdminAccount())){host.innerHTML=`<div class="fs-locked"><p>${esc(site.settings?.lyricsLockedText||'Song lyrics are available on the ₹499 Pro plan.')}</p><button class="button-primary" data-open-plans>Upgrade to unlock lyrics</button></div>`;return}
-  host.innerHTML=item.lyrics?`<div class="fs-lyrics-text">${esc(item.lyrics).replace(/\n/g,'<br>')}</div>`:'<p class="fs-empty">The studio has not added lyrics for this track yet.</p>';
+  let kind='lyrics',payload=item?String(item.lyrics||''):'';
+  if(!item)kind='empty';
+  else if(!(access.lyrics||isAdminAccount()))kind='locked';
+  else if(!payload)kind='none';
+  const sig=kind+'\u0000'+(item?item.id:'')+'\u0000'+payload;
+  if(sig===lyricSig)return;
+  lyricSig=sig;lyricActive=-1;
+  if(kind==='empty'){lyricLines=[];lyricTimed=false;host.innerHTML='<p class="fs-empty">Play a song to see its lyrics.</p>';return}
+  if(kind==='locked'){lyricLines=[];lyricTimed=false;host.innerHTML=`<div class="fs-locked"><p>${esc(site.settings?.lyricsLockedText||'Song lyrics are available on the ₹499 Pro plan.')}</p><button class="button-primary" data-open-plans>Upgrade to unlock lyrics</button></div>`;return}
+  if(kind==='none'){lyricLines=[];lyricTimed=false;host.innerHTML='<p class="fs-empty">The studio has not added lyrics for this track yet.</p>';return}
+  const parsed=parseLyrics(payload);
+  lyricLines=parsed.lines;lyricTimed=parsed.timed;
+  if(!lyricLines.length){lyricSig='none\u0000'+item.id+'\u0000';host.innerHTML='<p class="fs-empty">The studio has not added lyrics for this track yet.</p>';return}
+  host.innerHTML='<div class="fs-lyrics-text">'+lyricLines.map((l,i)=>'<div class="fs-lyric-line" data-lyric="'+i+'">'+(esc(l.text)||'&nbsp;')+'</div>').join('')+'</div>';
+  syncLyricsHighlight();
 }
+
 function renderFsPlans(){
   const host=$('#fs-plan-list');if(!host)return;
   host.innerHTML=plans.filter(p=>p.id!=='free').map(p=>`<button class="fs-plan-row ${access.plan===p.id?'is-current':''}" data-plan="${esc(p.id)}"><span><b>${esc(p.title)}</b><small>${esc(p.tagline||'')}</small></span><span class="fs-plan-price">${money(p.price)}</span>${access.plan===p.id?'<span class="fs-plan-tick">✓</span>':''}</button>`).join('');
@@ -903,6 +969,7 @@ function syncFsProgress(){
   if(elapsed)elapsed.textContent=seekable?fmt(audio.currentTime):'0:00';
   const duration=$('#fs-duration');
   if(duration)duration.textContent=seekable?fmt(audio.duration):(item?.mediaType==='song'?'--:--':(site.settings?.playerLiveTimeLabel||'LIVE'));
+  syncLyricsHighlight();
 }
 function syncFs(){
   if(!fsOpen)return;
@@ -1305,11 +1372,17 @@ function restoreNowPlaying(){
     updatePlayerUI();
   }catch{}
 }
+let lastContentRefresh=0;
+function refreshContent(){
+  try{if(typeof ContentSync!=='undefined'&&ContentSync&&typeof ContentSync.pollForChanges==='function'){ContentSync.pollForChanges();return}}catch{}
+  fetchSite(true);
+}
 let hiddenSince=0;
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){hiddenSince=Date.now();releaseWakeLock();saveNowPlaying();}
   else{
     updatePlayerUI();
+    if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();refreshContent()}
     if(pendingGate){pendingGate=false;openLogin();toast('That was your 30-second preview. Sign in to keep the music going.');return}
     if(pendingAdBreak){pendingAdBreak=false;showAdBreak()}
     else if(adRunning&&adEndsAt&&Date.now()>=adEndsAt)endAdBreak(adResumeOnEnd);
@@ -2166,3 +2239,4 @@ window.addEventListener('focus',refreshAdminUnlock);
 window.addEventListener('storage',e=>{if(e.key==='adminSession'||e.key==='tamilAIStream_user')refreshAdminUnlock()});
 boot();
 window.addEventListener('tamilAIStream-content-synced',()=>fetchSite(true));
+window.addEventListener('storage',e=>{if(e.key==='tamilAIStream_contentPulse')refreshContent()});

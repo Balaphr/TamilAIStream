@@ -80,6 +80,7 @@ async function publish(){
  try{
   if(!await saveDraft(false))return;
   const result=await api('/api/admin/publish',{method:'POST',body:{revision:draft.revision}});publishedRevision=result.publishedRevision;dirty=false;draftState();renderOverview();if(currentTab==='design')renderDesign();notify('Published! Your website is up to date.');
+  try{localStorage.setItem('tamilAIStream_contentPulse',String(Date.now()))}catch{}
  }catch(err){notify(err.message)}finally{buttons.forEach(x=>x.disabled=false)}
 }
 $('#save-draft').addEventListener('click',()=>saveDraft());$('#publish-now').addEventListener('click',publish);$('#publish-main').addEventListener('click',publish);

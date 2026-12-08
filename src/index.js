@@ -2990,7 +2990,7 @@ export default {
         return handleUpload(request, env, url);
       }
       if (url.pathname === '/api/manifest' && request.method === 'GET') {
-        return handleManifestGet(env);
+        return handleManifestGet(request, env);
       }
       if (url.pathname === '/api/manifest' && request.method === 'POST') {
         return handleManifestPost(request, env);
@@ -3279,7 +3279,7 @@ async function handleUpload(request, env, url) {
   }
 }
 
-async function handleManifestGet(env) {
+async function handleManifestGet(request, env) {
   try {
     if (!env.MEDIA_BUCKET) return json({ error: 'R2 not configured' }, 500);
     const obj = await env.MEDIA_BUCKET.get('content-manifest.json');
@@ -3305,8 +3305,24 @@ async function handleManifestGet(env) {
       ];
     }
 
+    // Conditional GET: the content sync polls this manifest on a timer, so let
+    // unchanged content answer 304 instead of re-sending the whole document.
+    // A manifest that just received the default FM seed always answers 200 so
+    // that first-time visitors still receive the seeded stations.
+    const seeded = Array.isArray(stations) && stations.length === 0;
+    const etag = '"' + String(manifest.updatedAt || '') + (seeded ? ':seeded' : '') + '"';
+    const inm = String((request && request.headers && request.headers.get('if-none-match')) || '')
+      .replace(/^W\//, '')
+      .replace(/"/g, '');
+    if (inm && !seeded && manifest.updatedAt && inm === String(manifest.updatedAt)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+      });
+    }
+
     return new Response(JSON.stringify(manifest), {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0', 'CDN-Cache-Control': 'no-store', 'Surrogate-Control': 'no-cache' },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0', 'CDN-Cache-Control': 'no-store', 'Surrogate-Control': 'no-cache', ETag: etag },
     });
   } catch (e) {
     return json({ error: e.message }, 500);
