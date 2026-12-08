@@ -9,7 +9,7 @@ let site = {settings:{},items:[]};
 const state = {view:'discover',category:'All',query:'',limit:18,currentId:null,playing:false,loading:false,shuffle:false,repeat:false,muted:false};
 const access={role:'guest',loggedIn:false,admin:false,plan:'free',planTitle:'Free',ads:false,fast:false,lyrics:false,songLimit:5,songTotal:0,lockedSongs:0,previewSeconds:30,nagSeconds:10,user:null};
 let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adRunning=false,adTimerId=null,nagTimerId=null,nagHideId=null,fsOpen=false,fsSeeking=false,authMode='login';
-const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, toastTimer=null;
+const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, toastTimer=null, activeStreamUrl='';
 const fallback='/assets/fallback-cover.jpg';
 const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
 /* Currency symbol shown next to every price. The published settings shipped
@@ -265,21 +265,23 @@ async function playItem(id,force=false,opts={}){
  if(guestGateLocked&&!access.loggedIn){openLogin();toast('Your free preview has ended. Sign in to keep listening.');return}
  if(!force && id===state.currentId && !audio.paused){audio.pause();return}
  const generation=++playGeneration;
- stopLoading();audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();
+ stopLoading();audio.pause();if(hls){hls.destroy();hls=null}
+ const sameSource=!force && id===state.currentId && !audio.ended && activeStreamUrl===item.streamUrl;
  state.currentId=id;state.playing=false;startLoading();syncCards();
+ if(!sameSource)audio.removeAttribute('src');audio.load();
  try {
    if(item.format==='hls' && !audio.canPlayType('application/vnd.apple.mpegurl')){
      const Hls=await loadHls();if(generation!==playGeneration)return;
      if(!Hls||!Hls.isSupported())throw new Error('HLS is not supported on this browser.');
      hls=new Hls({enableWorker:true,lowLatencyMode:false,maxBufferLength:30});
      hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&generation===playGeneration){stopLoading();state.playing=false;updatePlayerUI();toast('This stream is unavailable on your network right now.');hls.destroy();hls=null}});
-     hls.loadSource(item.streamUrl);hls.attachMedia(audio);
+     hls.loadSource(item.streamUrl);hls.attachMedia(audio);activeStreamUrl=item.streamUrl;
    } else if(downloads.has(id)){
      if(!blobUrls.has(id)&&downloads.get(id).blob)blobUrls.set(id,URL.createObjectURL(downloads.get(id).blob));
      const local=blobUrls.get(id);
-     if(local){audio.src=local;state.offlinePlayback=true}
-     else {audio.src=item.streamUrl;state.offlinePlayback=false}
-   } else {audio.src=item.streamUrl;state.offlinePlayback=false}
+     if(local){audio.src=local;state.offlinePlayback=true;activeStreamUrl='blob:'+id}
+     else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
+   } else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
    await audio.play();
  } catch(err){if(generation!==playGeneration)return;stopLoading();state.playing=false;updatePlayerUI();toast('Unable to play this source. Try again or choose another.');}
 }
@@ -1099,6 +1101,7 @@ function scheduleReconnect(reason){
     if(!state.currentId)return;
     const item=current();if(!item)return;
     if(!state.playing&&!state.loading)return;
+    if(item.format!=='hls'&&!audio.ended&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl){const p=audio.play();if(p&&typeof p.catch==='function')p.catch(()=>{});return}
     playItem(item.id,true);
   },wait);
   if(reason==='stalled')toast('Reconnecting to keep the music going…');
@@ -1744,7 +1747,7 @@ async function startCheckout(planId){
   const d=$('#checkout-dialog');
   if(d&&!d.open)d.showModal();
   try{
-    const r=await fetch('/api/user/checkout',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({planId}),cache:'no-store'});
+    const r=await fetch('/api/user/checkout',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({planId,provider:String(site.settings?.payProvider||'upi'),upiId:String(site.settings?.upiId||''),upiName:String(site.settings?.upiName||''),gpayPaymentLink:String(site.settings?.gpayPaymentLink||'')}),cache:'no-store'});
     const data=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(data.error||'Could not start the checkout.');
     co.orderId=data.order.id;
@@ -1841,7 +1844,7 @@ $('#otp-form')?.addEventListener('submit',async e=>{
     clearInterval(co.timer);
     const rc=d.receipt||{};
     $('#success-title').textContent=`${d.plan?d.plan.title:'Your plan'} is active`;
-    $('#success-text').textContent='Welcome to the family. Every song, every station, no interruptions.';
+    $('#success-text').textContent=`Enjoy your premium experience! You now have ${money(co.price)}/month access. Every song, every station, no interruptions.`;
     $('#success-receipt').innerHTML=`<span><b>${esc(money(rc.amount||co.price))}</b> / month</span>
       <span>${esc(rc.brand||'UPI')}${rc.last4?` •••• ${esc(rc.last4)}`:''}</span>
       <span>Receipt ${esc(co.orderId)}</span>

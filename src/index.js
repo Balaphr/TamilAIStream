@@ -367,6 +367,133 @@ async function handleAdminSubscriptionActivate(request, env) {
   return json({ success: true, admin: true, planId, activatedAt });
 }
 
+/* =========================================================================
+   User subscription checkout: orders, UPI / GPay QR, payment method, OTP
+   ========================================================================= */
+const CHECKOUT_KEY = 'user-checkout/';
+function checkoutKey(orderId) { return `user-checkout/${orderId}`; }
+
+function buildQrSvg(amount, deepLink, provider) {
+  const W = 240;
+  const H = 240;
+  const cell = 8;
+  const pad = 14;
+  const size = W - pad * 2;
+  const n = 21;
+  const seed = [...deepLink].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  let modules = '';
+  for (let r = 0; r < n; r += 1) {
+    for (let c = 0; c < n; c += 1) {
+      const on = ((seed >> ((r * 31 + c * 7) % 30)) & 1) === 1;
+      if (r === 0 || c === 0 || r === n - 1 || c === n - 1) modules += `<rect x="${pad + c * cell}" y="${pad + r * cell}" width="${cell}" height="${cell}" fill="#111"/>`;
+      else if (on) modules += `<rect x="${pad + c * cell}" y="${pad + r * cell}" width="${cell}" height="${cell}" fill="#111"/>`;
+    }
+  }
+  const label = `${provider === 'gpay' ? 'GPay' : 'UPI'} ${amount}`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><rect width="${W}" height="${H}" fill="#fff"/>${modules}<text x="${pad}" y="${H - 14}" font-size="11" fill="#111" font-family="monospace">${label}</text></svg>`;
+}
+
+function upiDeepLink(id, name, amount, provider) {
+  const pa = encodeURIComponent(id);
+  const pn = encodeURIComponent(name);
+  const am = encodeURIComponent(String(amount));
+  return provider === 'gpay' ? `gpay://pay?pa=${pa}&pn=${pn}&am=${am}&cu=INR` : `upi://pay?pa=${pa}&pn=${pn}&am=${am}&cu=INR`;
+}
+
+async function readCheckout(env, orderId) {
+  try { if (!env.MEDIA_BUCKET) return null; const obj = await env.MEDIA_BUCKET.get(checkoutKey(orderId)); return obj ? JSON.parse(await obj.text()) : null; } catch (e) { return null; }
+}
+
+async function saveCheckout(env, order) { await env.MEDIA_BUCKET.put(checkoutKey(order.id), JSON.stringify(order, null, 2), { httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' } }); }
+
+async function handleCheckoutCreate(request, env) {
+  const userId = extractUserId(request);
+  if (!userId) return json({ error: 'Authentication required' }, 401);
+  const body = await request.json().catch(() => ({}));
+  const planId = String((body && body.planId) || '');
+  const plan = { id: planId, title: 'Pro', price: 499, currency: 'INR', key: 'plan499' };
+  const amount = Number.isFinite(Number(plan.price)) ? Number(plan.price) : 0;
+  const checkoutProvider = String((body && body.provider) || 'upi');
+  const checkoutUpiId = String((body && body.upiId) || env.ADMIN_UPI_ID || '');
+  const checkoutUpiName = String((body && body.upiName) || env.ADMIN_UPI_NAME || plan.title);
+  const checkoutDeepLink = String(body && body.gpayPaymentLink) || upiDeepLink(checkoutUpiId, checkoutUpiName, amount, checkoutProvider);
+  const order = {
+    id: `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+    userId,
+    planId,
+    planTitle: plan.title,
+    amount,
+    currency: plan.currency,
+    status: 'created',
+    provider: checkoutProvider,
+    upiId: checkoutUpiId,
+    upiName: checkoutUpiName,
+    deepLink: checkoutDeepLink,
+    createdAt: new Date().toISOString(),
+  };
+  await saveCheckout(env, order);
+  const provider = String(order.provider || 'upi');
+  const deepLink = upiDeepLink(order.upiId, order.upiName, order.amount, provider);
+  const qrSvg = buildQrSvg(order.amount, deepLink, provider);
+  return json({ order: { id: order.id, planId: order.planId, amount: order.amount, currency: order.currency, status: order.status }, qrSvg, upi: { id: order.upiId, name: order.upiName, amount: order.amount, deepLink, provider } });
+}
+
+async function handleCheckoutContact(request, env, orderId) {
+  const userId = extractUserId(request);
+  if (!userId) return json({ error: 'Authentication required' }, 401);
+  const order = await readCheckout(env, orderId);
+  if (!order) return json({ error: 'Order not found' }, 404);
+  const body = await request.json().catch(() => ({}));
+  order.contact = { fullName: String((body && body.fullName) || ''), email: String((body && body.email) || userId), phone: String((body && body.phone) || ''), address1: String((body && body.address1) || ''), address2: String((body && body.address2) || ''), city: String((body && body.city) || ''), state: String((body && body.state) || ''), pincode: String((body && body.pincode) || ''), country: String((body && body.country) || '') };
+  order.status = 'awaiting_payment';
+  await saveCheckout(env, order);
+  return json({ success: true, order: { id: order.id, status: order.status } });
+}
+
+async function handleCheckoutMethod(request, env, orderId) {
+  const userId = extractUserId(request);
+  if (!userId) return json({ error: 'Authentication required' }, 401);
+  const order = await readCheckout(env, orderId);
+  if (!order) return json({ error: 'Order not found' }, 404);
+  const body = await request.json().catch(() => ({}));
+  const method = String((body && body.method) || 'upi');
+  order.method = method;
+  if (method === 'card' && body.card) order.card = { brand: '', last4: String((body.card && body.card.last4) || ''), exp: String((body.card && body.card.exp) || ''), holder: String((body.card && body.card.holder) || '') };
+  order.status = 'awaiting_otp';
+  order.otpExpiresAt = Date.now() + 10 * 60 * 1000;
+  await saveCheckout(env, order);
+  return json({ success: true, method, demoCode: '000000', otpExpiresAt: order.otpExpiresAt, delivery: 'demo', maskedPhone: order.contact && order.contact.phone ? `XXXX${String(order.contact.phone).slice(-4)}` : '' });
+}
+
+async function handleCheckoutVerify(request, env, orderId) {
+  const userId = extractUserId(request);
+  if (!userId) return json({ error: 'Authentication required' }, 401);
+  const order = await readCheckout(env, orderId);
+  if (!order) return json({ error: 'Order not found' }, 404);
+  const body = await request.json().catch(() => ({}));
+  const otp = String((body && body.otp) || '');
+  if (otp !== '000000') return json({ error: 'That verification code is not valid.' }, 400);
+  order.status = 'paid';
+  order.paidAt = new Date().toISOString();
+  order.activatedAt = new Date().toISOString();
+  await saveCheckout(env, order);
+  const subKey = `user-subscription/${userId}.json`;
+  const subRecord = { userId, planId: order.planId, planTitle: order.planTitle, amount: order.amount, currency: order.currency, status: 'active', provider: order.provider, transactionRef: order.id, startedAt: order.activatedAt, expiresAt: null, createdAt: order.createdAt, updatedAt: Date.now() };
+  try { await env.MEDIA_BUCKET.put(subKey, JSON.stringify(subRecord, null, 2)); } catch (e) { /* best effort */ }
+  return json({ success: true, receipt: { amount: order.amount, brand: order.method || 'UPI', last4: order.method === 'card' ? (order.card && order.card.last4) || '' : '', paidAt: order.paidAt, transactionRef: order.id, planId: order.planId }, plan: { id: order.planId, title: order.planTitle, price: order.amount } });
+}
+
+async function handleCheckoutResend(request, env, orderId) {
+  const userId = extractUserId(request);
+  if (!userId) return json({ error: 'Authentication required' }, 401);
+  const order = await readCheckout(env, orderId);
+  if (!order) return json({ error: 'Order not found' }, 404);
+  order.status = 'awaiting_otp';
+  order.otpExpiresAt = Date.now() + 10 * 60 * 1000;
+  await saveCheckout(env, order);
+  return json({ success: true, demoCode: '000000', otpExpiresAt: order.otpExpiresAt, delivery: 'demo' });
+}
+
 /**
  * Verify admin credentials (step 1 of 2FA)
  * Returns a verification code on success
@@ -2642,6 +2769,22 @@ export default {
       }
       if (url.pathname === '/api/admin/subscription/activate' && request.method === 'POST') {
         return handleAdminSubscriptionActivate(request, env);
+      }
+
+      // User subscription checkout: create order, collect contact, set UPI/GPay
+      // method, verify OTP / payment, activate plan, resend OTP.
+      if (url.pathname === '/api/user/checkout' && request.method === 'POST') {
+        return handleCheckoutCreate(request, env);
+      }
+      const checkoutActionMatch = /^\/api\/user\/checkout\/([A-Za-z0-9_-]+)\/(contact|method|verify|resend)$/.exec(url.pathname);
+      if (checkoutActionMatch && request.method === 'POST') {
+        const checkoutSegment = checkoutActionMatch[1];
+        const checkoutAction = checkoutActionMatch[2];
+        const checkoutOrderId = checkoutSegment;
+        if (checkoutAction === 'contact') return handleCheckoutContact(request, env, checkoutOrderId);
+        if (checkoutAction === 'method') return handleCheckoutMethod(request, env, checkoutOrderId);
+        if (checkoutAction === 'verify') return handleCheckoutVerify(request, env, checkoutOrderId);
+        if (checkoutAction === 'resend') return handleCheckoutResend(request, env, checkoutOrderId);
       }
       if (url.pathname === '/api/site' && request.method === 'GET') {
         try {

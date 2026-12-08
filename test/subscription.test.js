@@ -35,13 +35,13 @@ async function setup() {
   return { bucket, env, token: login.data.csrf };
 }
 
-async function request(env, path, method = 'GET', body, token) {
-  const headers = {};
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  if (token) headers.Authorization = `Bearer ${token}`;
+async function request(env, path, method = 'GET', body, token, headers = {}) {
+  const all = { ...headers };
+  if (body !== undefined) all['Content-Type'] = 'application/json';
+  if (token) all.Authorization = `Bearer ${token}`;
   const response = await worker.fetch(new Request(`https://test.local${path}`, {
     method,
-    headers,
+    headers: all,
     body: body === undefined ? undefined : JSON.stringify(body),
   }), env);
   return { response, data: await response.json() };
