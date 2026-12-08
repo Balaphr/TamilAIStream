@@ -9,7 +9,7 @@ let site = {settings:{},items:[]};
 const state = {view:'discover',category:'All',query:'',limit:18,currentId:null,playing:false,loading:false,shuffle:false,repeat:false,muted:false};
 const access={role:'guest',loggedIn:false,admin:false,plan:'free',planTitle:'Free',ads:false,fast:false,lyrics:false,songLimit:5,songTotal:0,lockedSongs:0,previewSeconds:30,nagSeconds:10,user:null};
 let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adRunning=false,adTimerId=null,nagTimerId=null,nagHideId=null,fsOpen=false,fsSeeking=false,authMode='login';
-const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, loadingUiTimer=null, loadingPending=false, toastTimer=null, activeStreamUrl='', resumePosition=0, resumeId='', interrupted=false;
+const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, loadingUiTimer=null, loadingPending=false, toastTimer=null, activeStreamUrl='', resumePosition=0, resumeId='', interrupted=false;let lastPosSync=0,itemNameMap=null,userPaused=false,pendingAdBreak=false,pendingGate=false,adEndsAt=0,adResumeOnEnd=false;
 const fallback='/assets/fallback-cover.jpg';
 const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
 /* Currency symbol shown next to every price. The published settings shipped
@@ -33,11 +33,16 @@ function flyIn(el,index){if(!el||reduceMotion()||!el.animate)return;try{el.anima
 function riseIn(el,index){if(!el||reduceMotion()||!el.animate)return;try{el.animate([{opacity:0,transform:'translate3d(0,26px,0)'},{opacity:1,transform:'translate3d(0,0,0)'}],{duration:620,delay:Math.min(index,6)*80,easing:'cubic-bezier(.2,.75,.2,1)',fill:'backwards'})}catch{}}
 function applyScrollingText(root=document){
   const narrow=window.matchMedia('(max-width:820px)').matches;
-  root.querySelectorAll('.scroll-text').forEach(sp=>{
-    const host=sp.parentElement;if(!host)return;
+  const list=root.querySelectorAll('.scroll-text');
+  if(!list.length)return;
+  // Read every width before touching the DOM: alternating reads and writes
+  // across a whole card grid forced one reflow per card on every render.
+  const rows=[];
+  list.forEach(sp=>{const host=sp.parentElement;if(!host)return;rows.push([sp,host,sp.scrollWidth,host.clientWidth])});
+  rows.forEach(([sp,host,w,h])=>{
     host.classList.remove('scrolling');sp.style.removeProperty('--shift');sp.style.removeProperty('--dur');
     if(reduceMotion()||!narrow)return;
-    const overflow=sp.scrollWidth-host.clientWidth;
+    const overflow=w-h;
     if(overflow>6){sp.style.setProperty('--shift',`-${Math.round(overflow+10)}px`);sp.style.setProperty('--dur',`${Math.min(11,Math.max(4.5,overflow/22)).toFixed(1)}s`);host.classList.add('scrolling')}
   });
 }
@@ -50,8 +55,12 @@ function setupTicker(){
     while(strip.firstChild)track.appendChild(strip.firstChild);
     strip.classList.add('ticker');strip.appendChild(track);
   }
-  const old=strip.querySelector('.strip-clone');if(old)old.remove();
+  const sig=track.innerHTML;
+  const old=strip.querySelector('.strip-clone');
+  if(old&&old.dataset.sig===sig){strip.classList.toggle('short',strip.scrollWidth<=strip.clientWidth);return}
+  if(old)old.remove();
   const clone=track.cloneNode(true);clone.classList.add('strip-clone');clone.setAttribute('aria-hidden','true');
+  clone.dataset.sig=sig;
   clone.querySelectorAll('[id]').forEach(n=>n.removeAttribute('id'));
   track.after(clone);
   strip.classList.toggle('short',strip.scrollWidth<=strip.clientWidth);
@@ -199,10 +208,32 @@ function setView(view,category='All'){
 }
 function toggleFavorite(id){
  if(favorites.has(id))favorites.delete(id);else favorites.add(id);
- memory.set('tamilai-favorites',[...favorites]);render();
+ memory.set('tamilai-favorites',[...favorites]);
+ // render() rebuilds every card on the page, which made the heart tap feel
+ // laggy. Repaint only the controls that can change.
+ if(state.view==='favorites'){render();return}
+ $$('[data-favorite]').forEach(b=>{
+   const on=favorites.has(b.dataset.favorite);
+   b.classList.toggle('is-favorite',on);
+   const name=b.closest('.station-card')?.querySelector('.card-name')?.textContent||'this station';
+   b.setAttribute('aria-label',on?`Remove from favourites: ${name}`:`Add to favourites: ${name}`);
+ });
+ $('#favorites-count').textContent=favorites.size||'';
+ updatePlayerUI();
 }
 function fmt(t){if(!Number.isFinite(t)||t<0)return '0:00';const m=Math.floor(t/60),s=Math.floor(t%60);return `${m}:${String(s).padStart(2,'0')}`}
 function current(){return site.items.find(x=>x.id===state.currentId)}
+/* Lock-screen / Android Auto progress needs a live position; it was only
+   written on track change, so the bar never moved. Throttled to 1/s. */
+function syncPositionState(force=false){
+ if(!('mediaSession'in navigator))return;
+ const now=Date.now();
+ if(!force&&now-lastPosSync<1000)return;
+ lastPosSync=now;
+ const item=current();
+ if(!item||item.mediaType!=='song'||!Number.isFinite(audio.duration)||audio.duration<=0)return;
+ try{navigator.mediaSession.setPositionState({duration:audio.duration,playbackRate:audio.playbackRate||1,position:Math.min(Math.max(0,audio.currentTime),audio.duration)})}catch{}
+}
 function updatePlayerUI(){
  const item=current(), playing=state.playing;
  $('#player-play').disabled=!item;$('#player-favorite').disabled=!item;
@@ -226,8 +257,7 @@ function updatePlayerUI(){
  const seekable=!!item&&item.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;
  $('#seek').disabled=!seekable;$('#elapsed').textContent=seekable?fmt(audio.currentTime):'0:00';$('#duration').textContent=seekable?fmt(audio.duration):(item?.mediaType==='song'?'--:--':(site.settings.playerLiveTimeLabel||'LIVE'));
  if(seekable)$('#seek').value=Math.round(audio.currentTime/audio.duration*1000); else $('#seek').value=0;
- const itemNames=new Map(site.items.map(x=>[x.id,x.name]));
- $$('.station-card').forEach(el=>{const id=el.dataset.cardId,yes=id===state.currentId&&playing,btn=el.querySelector('[data-play]'); el.classList.toggle('is-playing',yes); el.classList.toggle('is-current',id===state.currentId); if(btn){btn.setAttribute('aria-label',`${yes?'Pause':'Play'} ${itemNames.get(id)||''}`);el.querySelector('.card-play').innerHTML=icon(yes?'pause':'play')}});
+ syncCards();
  syncFs();
  if('mediaSession'in navigator){
   try{navigator.mediaSession.playbackState=playing?'playing':'paused'}catch{}
@@ -243,25 +273,27 @@ function updatePlayerUI(){
     });
    }catch{}
   }
-  if(item&&item.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0){
-   try{navigator.mediaSession.setPositionState({duration:audio.duration,playbackRate:audio.playbackRate||1,position:Math.min(audio.currentTime,audio.duration)})}catch{}
-  }
+  syncPositionState(true);
  }
  updateDocumentTitle();
 }
-function startLoading(){
+function startLoading(updateUi=true){
  clearTimeout(loadingTimer);clearTimeout(loadingUiTimer);
  loadingPending=true;
  // Playback is usually ready within a few hundred milliseconds, so the
  // 'Connecting...' badge is only surfaced when it genuinely takes longer.
- loadingUiTimer=setTimeout(()=>{if(loadingPending&&!state.playing){state.loading=true;updatePlayerUI()}},500);
+ // Only repaint on the transition: 'waiting' can fire many times per stall.
+ loadingUiTimer=setTimeout(()=>{if(loadingPending&&!state.playing&&!state.loading){state.loading=true;updatePlayerUI()}},500);
  loadingTimer=setTimeout(()=>{
+   // Never tear the stream down while the page is hidden: the OS may have
+   // paused us and the toast would be invisible anyway. Re-armed on return.
+   if(document.hidden)return;
    if(!loadingPending||state.playing)return;
    loadingPending=false;state.loading=false;
    audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();updatePlayerUI();
    toast('This station is taking too long. Try again or choose another.');
  },20000);
- updatePlayerUI();
+ if(updateUi)updatePlayerUI();
 }
 function stopLoading(){clearTimeout(loadingTimer);clearTimeout(loadingUiTimer);loadingPending=false;state.loading=false}
 const isLoading=()=>loadingPending;
@@ -299,19 +331,19 @@ function warmHls(){
  if(audio.canPlayType('application/vnd.apple.mpegurl'))return;
  if(!site.items.some(x=>x.format==='hls'))return;
  const go=()=>{if(!window.Hls&&!hlsPromise)loadHls().catch(()=>{})};
- if('requestIdleCallback'in window)requestIdleCallback(go,{timeout:6000});else setTimeout(go,3500);
+ if('requestIdleCallback'in window)requestIdleCallback(go,{timeout:1500});else setTimeout(go,1200);
 }
 async function playItem(id,force=false,opts={}){
  const item=site.items.find(x=>x.id===id)||(downloads.has(id)?{id,name:downloads.get(id).name,mediaType:'song',category:'Saved offline',format:'direct',coverUrl:downloads.get(id).cover}:null);
  if(!item)return;
  if(guestGateLocked&&!access.loggedIn){openLogin();toast('Your free preview has ended. Sign in to keep listening.');return}
- if(!force && id===state.currentId && !audio.paused){audio.pause();return}
+ if(!force && id===state.currentId && !audio.paused){userPaused=true;audio.pause();return}
  const generation=++playGeneration;
  // Remember where this song was so a reload (network recovery, restart)
  // continues from the same second instead of jumping back to 0:00.
  if(id===state.currentId&&!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
- else if(!(opts.resume&&resumeId===id))resumePosition=0;
- resumeId=id;
+ else if(!(resumeId===id&&resumePosition>0&&!audio.ended))resumePosition=0;
+ resumeId=id;userPaused=false;
  stopLoading();audio.pause();if(hls){hls.destroy();hls=null}
  const sameSource=!force && id===state.currentId && !audio.ended && activeStreamUrl===item.streamUrl;
  state.currentId=id;state.playing=false;startLoading();syncCards();
@@ -320,7 +352,8 @@ async function playItem(id,force=false,opts={}){
    if(item.format==='hls' && !audio.canPlayType('application/vnd.apple.mpegurl')){
      const Hls=await loadHls();if(generation!==playGeneration)return;
      if(!Hls||!Hls.isSupported())throw new Error('HLS is not supported on this browser.');
-     hls=new Hls({enableWorker:true,lowLatencyMode:false,maxBufferLength:30});
+     const buf=prefs.data?12:30;
+      hls=new Hls({enableWorker:true,lowLatencyMode:false,maxBufferLength:buf,backBufferLength:buf>15?15:5,maxMaxBufferLength:buf*2,startFragPrefetch:true});
      hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&generation===playGeneration){stopLoading();state.playing=false;updatePlayerUI();toast('This stream is unavailable on your network right now.');hls.destroy();hls=null}});
      hls.loadSource(item.streamUrl);hls.attachMedia(audio);activeStreamUrl=item.streamUrl;
    } else if(downloads.has(id)){
@@ -344,9 +377,9 @@ function togglePlay(){
   const item=current();
   if(!item){openFs();return}
   if(guestGateLocked&&!access.loggedIn){openLogin();toast('Your free preview has ended. Sign in to keep listening.');return}
-  if(!audio.paused&&!audio.ended){audio.pause();return}
+  if(!audio.paused&&!audio.ended){userPaused=true;audio.pause();return}
   if(!audio.ended&&(audio.currentSrc||audio.src)){
-    const playing=audio.play();
+    userPaused=false;const playing=audio.play();
     if(playing&&typeof playing.catch==='function')playing.catch(()=>playItem(state.currentId,true));
     return;
   }
@@ -371,8 +404,13 @@ function nextTrack(direction=1){
 }
 audio.addEventListener('playing',()=>{stopLoading();state.playing=true;updatePlayerUI()});
 audio.addEventListener('pause',()=>{if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI()});
-audio.addEventListener('waiting',()=>{if(state.currentId)startLoading()});
-audio.addEventListener('timeupdate',()=>{const yes=current()?.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;if(yes){$('#elapsed').textContent=fmt(audio.currentTime);$('#seek').value=Math.round(audio.currentTime/audio.duration*1000)}syncFsProgress()});
+audio.addEventListener('waiting',()=>{if(state.currentId)startLoading(false)});
+audio.addEventListener('timeupdate',()=>{
+ const yes=current()?.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;
+ if(yes)syncPositionState();
+ if(document.hidden)return;
+ if(yes){$('#elapsed').textContent=fmt(audio.currentTime);$('#seek').value=Math.round(audio.currentTime/audio.duration*1000)}
+ syncFsProgress()})
 audio.addEventListener('loadedmetadata',updatePlayerUI);
 let resizeTimer;addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{applyScrollingText();setupTicker()},160)});
 addEventListener('orientationchange',()=>setTimeout(()=>{applyScrollingText();setupTicker()},260));
@@ -403,16 +441,16 @@ document.addEventListener('click',e=>{
  const more=e.target.closest('[data-more]');if(more){state.limit+=18;render();return}
  const rail=e.target.closest('[data-rail]');if(rail){$('#featured-rail')?.scrollBy({left:(rail.dataset.rail==='left'?-1:1)*$('#featured-rail').clientWidth*.8,behavior:'smooth'})}
 });
-if('mediaSession'in navigator){for(const [action,fn] of Object.entries({play:()=>current()&&togglePlay(),pause:()=>audio.pause(),previoustrack:()=>nextTrack(-1),nexttrack:()=>nextTrack(1),
+if('mediaSession'in navigator){for(const [action,fn] of Object.entries({play:()=>current()&&togglePlay(),pause:()=>{userPaused=true;audio.pause()},previoustrack:()=>nextTrack(-1),nexttrack:()=>nextTrack(1),
  seekbackward:d=>{if(Number.isFinite(audio.duration))audio.currentTime=Math.max(0,audio.currentTime-(d.seekOffset||10))},
  seekforward:d=>{if(Number.isFinite(audio.duration))audio.currentTime=Math.min(audio.duration,audio.currentTime+(d.seekOffset||10))},
  seekto:d=>{if(Number.isFinite(audio.duration)&&d.seekTime!=null)audio.currentTime=Math.min(audio.duration,d.seekTime)},
- stop:()=>{audio.pause()}})){try{navigator.mediaSession.setActionHandler(action,fn)}catch{}}}
+ stop:()=>{userPaused=true;audio.pause()}})){try{navigator.mediaSession.setActionHandler(action,fn)}catch{}}}
 async function fetchSite(isUpdate=false){
  try{
   const data=globalThis.AttachedSiteData?.buildSite();
   if(!data)throw new Error('The local content adapter is unavailable.');
-  const old=current();site=data;applyAccess(data);const newer=current();
+  const old=current();site=data;itemNameMap=null;applyAccess(data);const newer=current();
   if(old&&(!newer||old.streamUrl!==newer.streamUrl)){++playGeneration;audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();state.currentId=null;stopLoading();toast('This station was updated. Choose it again to listen.')}
   brand();render();
  }catch(error){console.error('[TamilAI site] Could not load published content.',error);if(!isUpdate)$('#sections').innerHTML=empty('Could not load the collection','Check your connection and refresh.');}
@@ -765,8 +803,7 @@ function adBanner(){
 function showAdBreak(){
   if(adRunning||!access.ads||access.fast)return;
   const el=$('#ad-overlay');if(!el)return;
-  adRunning=true;
-  const wasPlaying=!audio.paused;
+  adRunning=true;pendingAdBreak=false;adResumeOnEnd=!userPaused;
   audio.pause();
   const s=site.settings||{},label=$('#ad-label');
   if(label)label.textContent=s.adLabel||'SPONSORED';
@@ -775,22 +812,33 @@ function showAdBreak(){
   const cta=$('#ad-cta');cta.textContent=s.adCta||'Advertise with us';
   if(s.adUrl){cta.href=s.adUrl;cta.target='_blank';cta.rel='noopener noreferrer'}else{cta.href='/login.html'}
   let left=Math.max(3,Number(s.adLengthSeconds)||10);
+  adEndsAt=Date.now()+left*1000;
   $('#ad-timer').textContent=left;
   el.hidden=false;requestAnimationFrame(()=>el.classList.add('visible'));
   clearInterval(adTimerId);
   adTimerId=setInterval(()=>{
-    left--;
-    $('#ad-timer').textContent=Math.max(0,left);
-    if(left<=0){endAdBreak(wasPlaying)}
+    // Wall-clock countdown: background timer throttling must not stretch the
+    // ad (and keep the music paused) for minutes after the screen locks.
+    left=Math.max(0,Math.ceil((adEndsAt-Date.now())/1000));
+    $('#ad-timer').textContent=left;
+    if(left<=0)endAdBreak(adResumeOnEnd);
   },1000);
-  $('#ad-skip').onclick=()=>endAdBreak(wasPlaying);
+  $('#ad-skip').onclick=()=>endAdBreak(adResumeOnEnd);
 }
 function endAdBreak(resume){
-  clearInterval(adTimerId);adTimerId=null;
+  clearInterval(adTimerId);adTimerId=null;adEndsAt=0;
   const el=$('#ad-overlay');if(!el)return;
   el.classList.remove('visible');setTimeout(()=>{el.hidden=true},220);
   adRunning=false;adSeconds=0;
-  if(resume&&state.currentId)playItem(state.currentId,true);
+  if(!resume||userPaused||!state.currentId)return;
+  // The source was only paused for the ad: resume it instead of reloading,
+  // which restarted the stream from scratch and caused an audible stutter.
+  if(!audio.ended&&(audio.currentSrc||audio.src)){
+    const p=audio.play();
+    if(p&&typeof p.catch==='function')p.catch(()=>playItem(state.currentId,true,{resume:true}));
+    return;
+  }
+  playItem(state.currentId,true,{resume:true});
 }
 /* ---------- listening clock: preview limit + ad breaks ---------- */
 setInterval(()=>{
@@ -799,15 +847,17 @@ setInterval(()=>{
   if(access.previewSeconds>0&&!access.loggedIn){
     listenedSeconds++;
     if(listenedSeconds>=access.previewSeconds){
-      guestGateLocked=true;audio.pause();
-      openLogin();
-      toast('That was your 30-second preview. Sign in to keep the music going.');
+      guestGateLocked=true;userPaused=true;audio.pause();
+      // Navigating while the tab is in the background kills playback with no
+      // explanation; hand over to the sign-in step when they come back.
+      if(document.hidden)pendingGate=true;
+      else{openLogin();toast('That was your 30-second preview. Sign in to keep the music going.')}
     }
   }
   if(access.ads){
     adSeconds++;
     const limit=Math.max(30,Number(s.adBreakSeconds)||240);
-    if(!access.fast&&adSeconds>=limit)showAdBreak();
+    if(!access.fast&&adSeconds>=limit){if(document.hidden)pendingAdBreak=true;else showAdBreak()}
   }
 },1000);
 /* ---------- full screen player ---------- */
@@ -1011,7 +1061,8 @@ function updateDocumentTitle(){
   document.title=item?`${state.playing?'▶ ':''}${item.name} · ${brand}`:(site.settings?.pageTitle||brand);
 }
 function syncCards(){
-  const itemNames=new Map(site.items.map(x=>[x.id,x.name]));
+  if(!itemNameMap)itemNameMap=new Map(site.items.map(x=>[x.id,x.name]));
+  const itemNames=itemNameMap;
   const cards=document.querySelectorAll('.station-card');
   for(const el of cards){
     const id=el.dataset.cardId,yes=id===state.currentId&&state.playing;
@@ -1123,7 +1174,7 @@ function aiPlay(item,why){
 function assistantAnswer(raw){
   const text=norm(raw);
   if(!text)return;
-  if(ASSISTANT_STOP.has(text)){audio.pause();aiSay('Paused. Say “play” whenever you want it back.');return}
+  if(ASSISTANT_STOP.has(text)){userPaused=true;audio.pause();aiSay('Paused. Say “play” whenever you want it back.');return}
   if(text==='play'||text==='resume'||text==='continue'){if(current()){if(audio.paused||audio.ended)togglePlay()}else aiSay('Pick a station or tell me a song name.');return}
   if(ASSISTANT_NEXT.has(text)){nextTrack(1);aiSay('Next one is playing.');return}
   if(ASSISTANT_PREV.has(text)){nextTrack(-1);aiSay('Going back one.');return}
@@ -1194,7 +1245,7 @@ function scheduleReconnect(reason){
   reconnectTimer=setTimeout(()=>{
     if(!state.currentId)return;
     const item=current();if(!item)return;
-    if(!state.playing&&!loadingPending)return;
+    if(userPaused)return;
     if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
     if(item.format!=='hls'&&!audio.ended&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl){const p=audio.play();if(p&&typeof p.catch==='function')p.catch(()=>playItem(item.id,true,{resume:true}));return}
     playItem(item.id,true,{resume:true});
@@ -1210,7 +1261,7 @@ audio.addEventListener('error',()=>{if(state.currentId&&audio.currentSrc&&state.
 function resumePlayback(){
   if(!state.currentId)return;
   const item=current();if(!item)return;
-  reconnectAttempts=0;clearTimeout(reconnectTimer);
+  reconnectAttempts=0;clearTimeout(reconnectTimer);userPaused=false;
   if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
   const sameSrc=item.format!=='hls'&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl;
   if(sameSrc&&!audio.ended){
@@ -1233,14 +1284,44 @@ window.addEventListener('offline',()=>{
 });
 
 /* ---------- hidden tab = zero DOM work, audio keeps playing ---------- */
+/* Remember the track and the second whenever the page goes to the background,
+   so an unexpected reload (tab discarded by the OS, a crash) comes back to the
+   same place instead of the idle player. */
+function saveNowPlaying(){
+  try{
+    if(!state.currentId){memory.set('tamilai-nowplaying',null);return}
+    let pos=audio.ended?0:Math.round(audio.currentTime||0);
+    // A resume that has not seeked yet still reports 0: keep the position the
+    // player is about to jump back to instead of overwriting it with 0.
+    if(pos===0&&resumeId===state.currentId&&resumePosition>0)pos=Math.round(resumePosition);
+    memory.set('tamilai-nowplaying',{id:state.currentId,pos});
+  }catch{}
+}
+function restoreNowPlaying(){
+  try{
+    const np=memory.get('tamilai-nowplaying',null);
+    if(!np||!np.id||!site.items.some(x=>x.id===np.id))return;
+    state.currentId=np.id;resumeId=np.id;resumePosition=Math.max(0,Number(np.pos)||0);
+    updatePlayerUI();
+  }catch{}
+}
 let hiddenSince=0;
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden){hiddenSince=Date.now();releaseWakeLock();}
+  if(document.hidden){hiddenSince=Date.now();releaseWakeLock();saveNowPlaying();}
   else{
-    if(hiddenSince&&Date.now()-hiddenSince>1500)updatePlayerUI();
+    updatePlayerUI();
+    if(pendingGate){pendingGate=false;openLogin();toast('That was your 30-second preview. Sign in to keep the music going.');return}
+    if(pendingAdBreak){pendingAdBreak=false;showAdBreak()}
+    else if(adRunning&&adEndsAt&&Date.now()>=adEndsAt)endAdBreak(adResumeOnEnd);
+    if(loadingPending&&!userPaused)startLoading(false);
+    // Android pauses the element when another app takes audio focus or the
+    // screen locks. Pick the same song back up on the exact second it stopped
+    // - no tap needed. A pause the listener asked for is never undone.
+    if(!userPaused&&!adRunning&&!guestGateLocked&&!loadingPending&&state.currentId&&audio.paused&&!audio.ended)resumePlayback();
     if(prefs.wake&&state.playing)requestWakeLock();
   }
 });
+addEventListener('pagehide',saveNowPlaying);
 
 /* ---------- wiring for the new surfaces ---------- */
 $('#mnav-search')?.addEventListener('click',openSearchSheet);
@@ -1465,7 +1546,7 @@ function runSplash(){
   const done=()=>{el.classList.add('is-done');document.body.classList.remove('splashing');setTimeout(()=>el.remove(),700)};
   document.body.classList.add('splashing');
   if(reduceMotion()||prefs.motion||seen){setTimeout(done,seen?120:460);memory.set('tamilai-splash',true);return}
-  setTimeout(()=>{memory.set('tamilai-splash',true);done()},1180);
+  setTimeout(()=>{memory.set('tamilai-splash',true);done()},700);
 }
 
 /* ---------- featured artwork rotates every 5 s ---------- */
@@ -2062,6 +2143,7 @@ async function boot(){
  document.querySelectorAll('[data-set-tab]').forEach(b=>{if(!b.dataset.bound){b.dataset.bound='1'}});
  try{await hydrateDownloads()}catch{}
  await fetchSite();
+ restoreNowPlaying();
  warmStreamOrigin();
  warmHls();
  startFeaturedRotation();
