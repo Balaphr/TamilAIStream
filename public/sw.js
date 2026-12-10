@@ -19,33 +19,29 @@ const IMAGE_CACHE = 'tamilai-img-v' + APP_VERSION;
 const ICON_CACHE = 'tamilai-icons-v' + APP_VERSION;
 const MAX_IMAGE_CACHE = 150;
 
+/* Only what this page actually renders with. The old list precached ~1.1 MB of
+   scripts and styles the home page never loads (script.js, yt-music.js,
+   ai-glass.css …), which downloaded on install and stole bandwidth from the
+   very first paint it was meant to speed up. */
 const CRITICAL_ASSETS = [
   '/',
   '/index.html',
-  '/ultra-perf.css',
-  '/yt-music.css',
-  '/style.css',
-  '/premium-ui.css',
-  '/ai-glass.css',
-  '/ultra-perf.js',
-  '/script.js',
-  '/yt-music.js',
-  '/data-store.js',
-  '/ai-home.js',
-  '/pwa.js',
-  '/pwa-splash.js',
-  '/pwa-install.css',
-  '/icons/favicon-32.png',
-  '/icons/apple-touch-icon.png',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
-  '/icons/icon-maskable-512.png',
+  '/assets/site.css',
+  '/assets/site.js',
+  '/assets/logo.svg',
+  '/assets/icons.svg',
   '/manifest.webmanifest'
 ];
 
+/* `?force=1` exists purely so the worker can be exercised on localhost, where
+   it is otherwise inert (that guard keeps the dev server from serving stale
+   assets while editing). */
+const FORCE_ACTIVE = self.location.search.indexOf('force=1') !== -1;
+const isDev = !FORCE_ACTIVE &&
+  (self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1');
+
 /* ---- Install ---- */
 self.addEventListener('install', (event) => {
-  const isDev = self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1';
   if (isDev) { self.skipWaiting(); return; }
   event.waitUntil(
     caches.open(CACHE_NAME)
@@ -103,7 +99,6 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  const isDev = self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1';
   if (isDev) return;
 
   /* Never intercept /api/* or cross-origin */

@@ -2664,13 +2664,62 @@ try {
   DEPLOY_TIME = Date.now().toString();
 }
 
-function getCacheHeaders(pathname) {
+const CACHE_EXT_IMAGE = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'ico', 'bmp']);
+const CACHE_EXT_AUDIO = new Set(['mp3', 'wav', 'ogg', 'oga', 'aac', 'm4a', 'flac', 'opus', 'webm']);
+const CACHE_EXT_CODE = new Set(['js', 'mjs', 'css', 'map', 'woff', 'woff2', 'ttf', 'eot']);
+
+/**
+ * Cache policy for everything served out of the Workers static asset store.
+ *
+ * The old policy was `no-store` on every single response, which meant the
+ * browser re-downloaded the logo, the hero photo and every card thumbnail on
+ * every visit *and* on every in-page re-render — that is what made thumbnails
+ * appear to load slowly on a warm visit. HTML still revalidates on every load
+ * so a deploy is picked up immediately; everything else is cached by type, and
+ * assets the HTML references with `?v=<deploy time>` are immutable forever.
+ *
+ * `wrapResponse()` is handed `pathname + search` so the version query survives.
+ */
+function getCacheHeaders(path) {
+  const raw = String(path || '/');
+  const pathname = raw.split('?')[0];
+  const isHtml = pathname === '/' || pathname === '' || pathname.endsWith('.html');
+  if (isHtml) {
+    return {
+      'Cache-Control': 'no-cache, must-revalidate',
+      'CDN-Cache-Control': 'no-cache',
+      'Surrogate-Control': 'no-store',
+    };
+  }
+  if (/[?&]v=[^&]+/.test(raw)) {
+    return {
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'CDN-Cache-Control': 'public, max-age=31536000',
+    };
+  }
+  const dot = pathname.lastIndexOf('.');
+  const ext = dot > -1 ? pathname.slice(dot + 1).toLowerCase() : '';
+  if (CACHE_EXT_IMAGE.has(ext)) {
+    return {
+      'Cache-Control': 'public, max-age=86400, stale-while-revalidate=604800',
+      'CDN-Cache-Control': 'public, max-age=86400',
+    };
+  }
+  if (CACHE_EXT_AUDIO.has(ext)) {
+    return {
+      'Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400',
+      'CDN-Cache-Control': 'public, max-age=3600',
+    };
+  }
+  if (CACHE_EXT_CODE.has(ext)) {
+    return {
+      'Cache-Control': 'public, max-age=300, stale-while-revalidate=86400',
+      'CDN-Cache-Control': 'public, max-age=300',
+    };
+  }
   return {
-    'Cache-Control': 'no-cache, no-store, must-revalidate',
-    'Pragma': 'no-cache',
-    'Expires': '0',
-    'CDN-Cache-Control': 'no-store',
-    'Surrogate-Control': 'no-cache',
+    'Cache-Control': 'public, max-age=60, stale-while-revalidate=3600',
+    'CDN-Cache-Control': 'public, max-age=60',
   };
 }
 
@@ -3103,16 +3152,16 @@ export default {
         const newUrl = new URL(url.origin + newPath);
         const assetReq = new Request(newUrl.toString(), request);
         const resp = await env.ASSETS.fetch(assetReq);
-        if (resp.ok) return wrapResponse(resp, newPath, env);
+        if (resp.ok) return wrapResponse(resp, newPath + url.search, env);
       }
 
       const resp = await env.ASSETS.fetch(request);
       if (resp.status === 404 && !url.pathname.includes('.')) {
         const withHtml = new URL(url.origin + url.pathname + '.html');
         const retry = await env.ASSETS.fetch(new Request(withHtml.toString(), request));
-        if (retry.ok) return wrapResponse(retry, url.pathname + '.html', env);
+        if (retry.ok) return wrapResponse(retry, url.pathname + '.html' + url.search, env);
       }
-      return wrapResponse(resp, url.pathname, env);
+      return wrapResponse(resp, url.pathname + url.search, env);
 
     } catch (e) {
       return new Response(JSON.stringify({ error: e.message }), {
@@ -3177,9 +3226,13 @@ async function runNewsAutoCleanup(env) {
   } catch (_) { /* best-effort */ }
 }
 
-function wrapResponse(resp, pathname, env) {
+function wrapResponse(resp, path, env) {
+  // `path` is pathname + search: the query carries the deploy-time cache
+  // buster, while the extension tests below only care about the pathname.
+  const fullPath = String(path || '');
+  const pathname = fullPath.split('?')[0];
   const headers = new Headers(resp.headers);
-  const cacheHeaders = getCacheHeaders(pathname);
+  const cacheHeaders = getCacheHeaders(fullPath);
   Object.entries(cacheHeaders).forEach(([k, v]) => headers.set(k, v));
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'SAMEORIGIN');
@@ -3632,18 +3685,36 @@ async function handleMediaGet(url, request, env) {
         range = { start: match[1] === '' ? null : parseInt(match[1], 10), end: match[2] === '' ? null : parseInt(match[2], 10) };
       }
     }
+    const inm = request.headers.get('if-none-match');
+    const ifRange = request.headers.get('if-range');
 
-    // First fetch without a range to get size for suffix/open-ended requests,
-    // unless a precise range was given (then do a single ranged read).
-    const headObj = await env.MEDIA_BUCKET.head(key);
-    if (!headObj) return new Response('Not found', { status: 404 });
-    const total = Number(headObj.size) || 0;
+    const dot = key.lastIndexOf('.');
+    const ext = dot > -1 ? key.slice(dot + 1).toLowerCase() : '';
+
+    // The first request for a track is either unconditional or "bytes=0-"
+    // (the whole object). Both are answered by ONE R2 read: the size and the
+    // validators ride along with the body, which removes a round trip from in
+    // front of the first audio byte. Anything else still needs head() first so
+    // the total length is known before a ranged read can be issued.
+    const singleRead = !inm && (!range || (range.start === 0 && range.end === null));
+
+    let meta = null;
+    let body = null;
+    if (singleRead) {
+      const obj = await env.MEDIA_BUCKET.get(key);
+      if (!obj) return new Response('Not found', { status: 404 });
+      meta = obj;
+      body = obj.body;
+    } else {
+      meta = await env.MEDIA_BUCKET.head(key);
+      if (!meta) return new Response('Not found', { status: 404 });
+    }
+    const total = Number(meta.size) || 0;
 
     const headers = new Headers();
-    headObj.writeHttpMetadata(headers);
+    meta.writeHttpMetadata(headers);
     // Ensure correct Content-Type for images/audio even if metadata is missing
     if (!headers.get('Content-Type') || headers.get('Content-Type') === 'application/octet-stream') {
-      const ext = key.split('.').pop().toLowerCase();
       const mimeMap = {
         'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
         'gif': 'image/gif', 'webp': 'image/webp', 'svg': 'image/svg+xml',
@@ -3655,26 +3726,73 @@ async function handleMediaGet(url, request, env) {
       if (mimeMap[ext]) headers.set('Content-Type', mimeMap[ext]);
     }
     headers.set('Accept-Ranges', 'bytes');
-    headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
-    headers.set('CDN-Cache-Control', 'no-store');
-    headers.set('Surrogate-Control', 'no-cache');
+    // R2 keys are content-addressed in practice (uploads are timestamped), so
+    // covers and audio can be cached by the browser and the CDN. Without this
+    // every page load re-downloaded every thumbnail from R2.
+    const isImage = CACHE_EXT_IMAGE.has(ext);
+    const isAudio = CACHE_EXT_AUDIO.has(ext);
+    const etag = meta.httpEtag || (meta.etag ? `"${meta.etag}"` : '');
+    if (etag) headers.set('ETag', etag);
+    if (isImage || isAudio) {
+      headers.set('Cache-Control', isImage
+        ? 'public, max-age=86400, stale-while-revalidate=604800'
+        : 'public, max-age=3600, stale-while-revalidate=86400');
+      headers.set('CDN-Cache-Control', isImage ? 'public, max-age=86400' : 'public, max-age=3600');
+    } else {
+      // Anything else under /api/media/ (manifests, JSON side-cars) is mutable.
+      headers.set('Cache-Control', 'no-cache, must-revalidate');
+      headers.set('CDN-Cache-Control', 'no-cache');
+    }
     headers.set('Access-Control-Allow-Origin', '*');
 
-    if (!range) {
-      const obj = await env.MEDIA_BUCKET.get(key);
-      if (!obj) return new Response('Not found', { status: 404 });
+    // Conditional GET: covers are immutable per key, so a matching
+    // If-None-Match answers 304 without reading a single byte out of R2.
+    // Only reachable on the head() path (singleRead requires !inm), so a
+    // body was never fetched just to throw it away.
+    if (etag && inm && inm.split(',').some(t => t.trim() === etag || t.trim() === '*')) {
+      const conditional = new Headers(headers);
+      conditional.delete('Content-Length');
+      return new Response(null, { status: 304, headers: conditional });
+    }
+
+    // RFC 7233 s3.2: a Range may only be honoured when If-Range (if present)
+    // still matches the current validator. A stale one must fall back to the
+    // whole object, otherwise the player splices bytes from two different
+    // versions of the file together.
+    if (range && ifRange && ifRange !== '*' && ifRange !== etag) range = null;
+
+    if (singleRead && range) {
+      // "bytes=0-" asked for exactly the object we already hold.
+      if (total === 0) {
+        headers.set('Content-Range', 'bytes */0');
+        return new Response(null, { status: 416, headers });
+      }
+      headers.set('Content-Range', `bytes 0-${total - 1}/${total}`);
       headers.set('Content-Length', String(total));
-      return new Response(obj.body, { status: 200, headers });
+      return new Response(body, { status: 206, headers });
+    }
+
+    if (!range) {
+      if (!body) {
+        const obj = await env.MEDIA_BUCKET.get(key);
+        if (!obj) return new Response('Not found', { status: 404 });
+        body = obj.body;
+      }
+      headers.set('Content-Length', String(total));
+      return new Response(body, { status: 200, headers });
     }
 
     let start = range.start;
     let end = range.end;
     if (start === null && end === null) {
       // Empty "bytes=-" is invalid; treat as full body.
-      const obj = await env.MEDIA_BUCKET.get(key);
-      if (!obj) return new Response('Not found', { status: 404 });
+      if (!body) {
+        const obj = await env.MEDIA_BUCKET.get(key);
+        if (!obj) return new Response('Not found', { status: 404 });
+        body = obj.body;
+      }
       headers.set('Content-Length', String(total));
-      return new Response(obj.body, { status: 200, headers });
+      return new Response(body, { status: 200, headers });
     }
     if (start === null) {
       // Suffix range: last `end` bytes.

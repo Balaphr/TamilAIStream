@@ -322,8 +322,17 @@ window.Auth = (function () {
     // --- Firebase sign-out (non-blocking, best-effort) ---
     function firebaseSignOut() {
         try {
-            if (typeof firebase !== 'undefined' && firebase.auth && firebase.auth().currentUser) {
-                firebase.auth().signOut();
+            if (typeof firebase !== 'undefined') {
+                if (firebase.auth && firebase.auth().currentUser) firebase.auth().signOut();
+                return;
+            }
+            // This page keeps the SDK out of the initial load — fetch it on demand.
+            if (typeof window.loadFirebaseSdk === 'function') {
+                window.loadFirebaseSdk().then(function () {
+                    if (typeof firebase !== 'undefined' && firebase.auth && firebase.auth().currentUser) {
+                        firebase.auth().signOut();
+                    }
+                }).catch(function () { /* ignore */ });
             }
         } catch (e) { /* ignore */ }
     }

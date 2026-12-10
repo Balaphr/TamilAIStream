@@ -1054,6 +1054,33 @@
 
     global.ContentSync = ContentSync;
 
+    /* R2 discovery lists up to five prefixes with limit=1000 on every single
+       page load — several large JSON payloads and five R2 LIST operations that
+       ran while the first paint and the thumbnails were still competing for
+       the connection. It is idempotent, so it now runs at most once every six
+       hours, and only once the page has completely finished loading. */
+    const R2_DISCOVERY_INTERVAL_MS = 6 * 60 * 60 * 1000;
+    function needsR2Discovery() {
+        try {
+            const last = Number(readLocalStorage('tamilAIStream_lastR2Discovery', '0')) || 0;
+            if (last && Date.now() - last < R2_DISCOVERY_INTERVAL_MS) return false;
+            try { localStorage.setItem('tamilAIStream_lastR2Discovery', String(Date.now())); } catch (_) { /* ignore */ }
+            return true;
+        } catch (e) {
+            return true;
+        }
+    }
+    function runR2DiscoveryWhenIdle() {
+        if (!needsR2Discovery()) return;
+        const run = () => { global.ContentSync?.discoverR2Songs?.().catch(() => {}); };
+        const idle = () => {
+            if ('requestIdleCallback' in global) global.requestIdleCallback(run, { timeout: 15000 });
+            else setTimeout(run, 4000);
+        };
+        if (document.readyState === 'complete') setTimeout(idle, 0);
+        else global.addEventListener?.('load', idle, { once: true });
+    }
+
     global.addEventListener?.('DOMContentLoaded', () => {
         // On writer pages (Builder/Admin), skip the initial manifest pull —
         // the writer page manages its own overrides via AdminEditor and
@@ -1071,7 +1098,7 @@
             // 1. Import any new audio files not yet in the manifest
             // 2. Patch existing songs with missing album covers (proximity match)
             // This is idempotent — existing songs are never duplicated.
-            global.ContentSync?.discoverR2Songs?.().catch(() => {});
+            runR2DiscoveryWhenIdle();
             // Sync every 10 minutes (304 Not Modified avoids data transfer when unchanged)
             global.ContentSync?.startSyncing?.(600000);
         }).catch(() => {});

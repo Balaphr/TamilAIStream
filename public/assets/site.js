@@ -6,7 +6,7 @@ const icon = name => `<svg aria-hidden="true"><use href="/assets/icons.svg#${nam
 const memory = {get(key, fallback){try{return JSON.parse(localStorage.getItem(key)) ?? fallback}catch{return fallback}},set(key,value){try{localStorage.setItem(key,JSON.stringify(value))}catch{}}};
 let favorites = new Set(memory.get('tamilai-favorites',[]));
 let site = {settings:{},items:[]};
-const state = {view:'discover',category:'All',query:'',limit:18,currentId:null,playing:false,loading:false,shuffle:false,repeat:false,muted:false};
+const state = {view:'discover',category:'All',query:'',limit:18,currentId:null,playing:false,loading:false,startFailed:false,shuffle:false,repeat:false,muted:false};
 const access={role:'guest',loggedIn:false,admin:false,plan:'free',planTitle:'Free',ads:false,fast:false,lyrics:false,songLimit:5,songTotal:0,lockedSongs:0,previewSeconds:30,nagSeconds:10,user:null};
 let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adRunning=false,adTimerId=null,nagTimerId=null,nagHideId=null,fsOpen=false,fsSeeking=false,authMode='login';
 const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, loadingUiTimer=null, loadingPending=false, toastTimer=null, activeStreamUrl='', resumePosition=0, resumeId='', interrupted=false;let lastPosSync=0,itemNameMap=null,userPaused=false,pendingAdBreak=false,pendingGate=false,adEndsAt=0,adResumeOnEnd=false;
@@ -89,7 +89,7 @@ function brand(){
  $$('[data-brand-name]').forEach(x=>x.textContent=s.brandName||'TamilAI');
  $$('[data-brand-suffix]').forEach(x=>x.textContent=s.brandSuffix||'');
  $$('[data-brand-tagline]').forEach(x=>x.textContent=s.brandTagline||'');
- $$('[data-brand-logo]').forEach(x=>{x.dataset.usedFallback='';x.src=s.logoUrl||'/assets/logo.svg'});
+ $$('[data-brand-logo]').forEach(x=>{const url=s.logoUrl||'/assets/logo.svg';if(x.getAttribute('src')!==url){x.dataset.usedFallback='';x.src=url}});
  $('#announcement').textContent=s.announcement||'';
  $$('[data-label]').forEach(x=>{const value=s[x.dataset.label];if(typeof value==='string')x.textContent=value});
  $('#search').placeholder=s.searchPlaceholder||'Search';
@@ -97,7 +97,9 @@ function brand(){
  $('#hero-title').textContent=s.heroTitle||'';
  $('#hero-description').textContent=s.heroDescription||'';
  $('#hero-button-text').textContent=s.heroButton||'Start listening';
- $('#hero-image').dataset.usedFallback='';$('#hero-image').src=s.heroImage||'/assets/hero.jpg';
+ const heroUrl=s.heroImage||'/assets/hero.jpg';
+ const heroImg=$('#hero-image');
+ if(heroImg&&heroImg.getAttribute('src')!==heroUrl){heroImg.dataset.usedFallback='';heroImg.src=heroUrl}
  $('#footer-text').textContent=s.footerText||'';
  const social=$('#social-links');social.replaceChildren();
  for(const [label,url] of [[s.socialInstagramLabel||'Instagram',s.instagramUrl],[s.socialYoutubeLabel||'YouTube',s.youtubeUrl],[s.socialEmailLabel||'Email',s.contactEmail&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s.contactEmail)?'mailto:'+s.contactEmail:'']]){if(url){const a=document.createElement('a');a.textContent=label;a.href=url;if(url.startsWith('https:')){a.target='_blank';a.rel='noopener noreferrer'}social.append(a)}}
@@ -120,13 +122,21 @@ function brand(){
  const fav=$('#favicon');if(fav&&(s.faviconUrl||s.logoUrl))fav.setAttribute('href',s.faviconUrl||s.logoUrl);
  imageFallback();
 }
+/* Only the cards that are actually on screen at first paint may load eagerly.
+   The old rule was "index < 10 *per section*", which queued ~30 eager
+   downloads before a single one of them could be seen — they all competed
+   with each other and with the audio stream, so every thumbnail arrived late.
+   `render()` resets the budget, so it always describes one paint. */
+let imgEagerBudget=6;
 function card(item,index=0){
  const fav=favorites.has(item.id),playing=state.currentId===item.id&&state.playing;
- const eager=index<10?'eager':'lazy';
+ const eagerRank=imgEagerBudget--;
+ const eager=eagerRank>=0?'eager':'lazy';
+ const priority=eagerRank>=0&&eagerRank<2?' fetchpriority="high"':'';
  const anim=`anim-${(index%6)+1}`;
  const saved=downloads.has(item.id);
  const dl=item.mediaType==='song'?`<button class="dl-btn ${saved?'is-saved':''}" data-download="${esc(item.id)}" aria-label="${saved?'Remove download':'Download'} ${esc(item.name)}" title="${esc(saved?(site.settings?.savedOfflineLabel||'Saved offline'):(site.settings?.downloadButtonLabel||'Download'))}">${saved?icon('check'):icon('download')}</button>`:'';
- return `<article class="station-card ${anim}" data-card-id="${esc(item.id)}"><div class="card-image"><img src="${esc(item.coverUrl||fallback)}" alt="" loading="${eager}" decoding="async"><span class="live-badge ${item.mediaType==='song'?'song':''}">${item.mediaType==='song'?'AUDIO':'RADIO'}</span>${dl}<button class="card-image-button" data-play="${esc(item.id)}" aria-label="${playing?'Pause':'Play'} ${esc(item.name)}"></button><span class="card-play">${icon(playing?'pause':'play')}</span></div><div class="card-text"><div class="card-copy"><p class="card-name" title="${esc(item.name)}"><span class="scroll-text">${esc(item.name)}</span></p><p class="card-subtitle" title="${esc(item.description||item.category)}"><span class="scroll-text">${esc(item.description||item.category)}</span></p></div><button class="fav-btn ${fav?'is-favorite':''}" data-favorite="${esc(item.id)}" aria-label="${fav?'Remove from':'Add to'} favourites: ${esc(item.name)}">${icon('heart')}</button></div></article>`;
+ return `<article class="station-card ${anim}" data-card-id="${esc(item.id)}"><div class="card-image"><img src="${esc(item.coverUrl||fallback)}" alt="" loading="${eager}" decoding="async"${priority}><span class="live-badge ${item.mediaType==='song'?'song':''}">${item.mediaType==='song'?'AUDIO':'RADIO'}</span>${dl}<button class="card-image-button" data-play="${esc(item.id)}" aria-label="${playing?'Pause':'Play'} ${esc(item.name)}"></button><span class="card-play">${icon(playing?'pause':'play')}</span></div><div class="card-text"><div class="card-copy"><p class="card-name" title="${esc(item.name)}"><span class="scroll-text">${esc(item.name)}</span></p><p class="card-subtitle" title="${esc(item.description||item.category)}"><span class="scroll-text">${esc(item.description||item.category)}</span></p></div><button class="fav-btn ${fav?'is-favorite':''}" data-favorite="${esc(item.id)}" aria-label="${fav?'Remove from':'Add to'} favourites: ${esc(item.name)}">${icon('heart')}</button></div></article>`;
 }
 function empty(title,detail){return `<div class="empty">${icon('disc')}<b>${esc(title)}</b><p>${esc(detail)}</p></div>`}
 function sectionHead(config,action=''){
@@ -176,9 +186,28 @@ function lockedTeaser(){
  const plans2=plans.filter(p=>p.id!=='free');
  return `<section class="section locked-section"><div class="locked-card"><div class="locked-icon">🔒</div><div><h3>${access.lockedSongs} songs are locked</h3><p>You can see ${access.songLimit} of ${access.songTotal} songs on this plan. Upgrade to unlock the full library.</p></div><div class="locked-actions">${plans2.map(p=>`<button class="locked-plan" data-plan="${esc(p.id)}"><b>${esc(p.title)}</b><span>${money(p.price)}/mo</span></button>`).join('')}</div></div></section>`;
 }
+/* Rebuilding #sections throws away every <img> that is still downloading and
+   re-queues all of them, which is why thumbnails looked half-loaded after a
+   background→foreground switch. fetchSite() runs on boot, on every content
+   sync tick and on every return to the tab — so before touching the DOM we
+   check whether anything the user can actually see has changed. */
+let lastRenderSignature=null;
+function renderSignature(){
+ try{
+  return JSON.stringify({
+   site:site,
+   view:state.view,query:state.query,category:state.category,limit:state.limit,
+   favorites:[...favorites],
+   ads:!!access.ads,freeMode:!!access.freeMode,
+   lockedSongs:access.lockedSongs,songLimit:access.songLimit,songTotal:access.songTotal,
+   plans:plans,downloads:[...downloads.keys()]
+  });
+ }catch{return null}
+}
 function render(){
  const s=site.settings;
  if(!s.featuredSection)return;
+ imgEagerBudget=6;
  const searching=!!state.query.trim();
  const showHero=state.view==='discover'&&!searching&&s.heroEnabled;
  $('#hero').hidden=!showHero;
@@ -202,6 +231,7 @@ function render(){
  if(access.ads)$('#sections').insertAdjacentHTML('afterbegin',adBanner());
  else if(access.freeMode&&!access.loggedIn)$('#sections').insertAdjacentHTML('afterbegin',freeBanner());
  imageFallback($('#sections')); updatePlayerUI(); motionPass();
+ lastRenderSignature=renderSignature();
 }
 function setView(view,category='All'){
  state.view=view;state.category=category;state.limit=18;state.query='';memory.set('tamilai-view',view);render();window.scrollTo({top:0,behavior:'smooth'});
@@ -218,8 +248,11 @@ function toggleFavorite(id){
    const name=b.closest('.station-card')?.querySelector('.card-name')?.textContent||'this station';
    b.setAttribute('aria-label',on?`Remove from favourites: ${name}`:`Add to favourites: ${name}`);
  });
- $('#favorites-count').textContent=favorites.size||'';
- updatePlayerUI();
+  $('#favorites-count').textContent=favorites.size||'';
+  updatePlayerUI();
+  // The DOM already shows the new heart; keep the signature in step so the
+  // next content sync does not treat this as an unrelated change and rebuild.
+  lastRenderSignature=renderSignature();
 }
 function fmt(t){if(!Number.isFinite(t)||t<0)return '0:00';const m=Math.floor(t/60),s=Math.floor(t%60);return `${m}:${String(s).padStart(2,'0')}`}
 function current(){return site.items.find(x=>x.id===state.currentId)}
@@ -234,8 +267,32 @@ function syncPositionState(force=false){
  if(!item||item.mediaType!=='song'||!Number.isFinite(audio.duration)||audio.duration<=0)return;
  try{navigator.mediaSession.setPositionState({duration:audio.duration,playbackRate:audio.playbackRate||1,position:Math.min(Math.max(0,audio.currentTime),audio.duration)})}catch{}
 }
+/* MediaSession is the only part of the player UI that still matters while the
+   page is backgrounded — it is what Android renders on the lock screen and in
+   the media notification. Everything else writes into a document nobody is
+   painting. 'pause', 'playing' and 'waiting' fire exactly when the OS takes
+   audio focus away, so doing full DOM work there is wasted CPU on a phone. */
+function syncMediaSession(item,playing){
+ const cover=item?.coverUrl||fallback;
+ if(!('mediaSession'in navigator))return;
+ try{navigator.mediaSession.playbackState=playing?'playing':'paused'}catch{}
+ if(item&&lastMetaId!==item.id){
+  lastMetaId=item.id;
+  try{
+   const art=new URL(cover,location.origin).href;
+   navigator.mediaSession.metadata=new MediaMetadata({
+     title:item.name,
+     artist:`${site.settings.brandName||'TamilAI'}${site.settings.brandSuffix||'.stream'} · ${item.category||'Tamil music'}`,
+     album:item.description||(item.mediaType==='song'?'TamilAI songs':'TamilAI live FM'),
+     artwork:[{src:art,sizes:'512x512',type:'image/jpeg'}]
+   });
+  }catch{}
+ }
+ syncPositionState(true);
+}
 function updatePlayerUI(){
  const item=current(), playing=state.playing;
+ if(document.hidden){syncMediaSession(item,playing);updateDocumentTitle();return}
  $('#player-play').disabled=!item;$('#player-favorite').disabled=!item;
  $('#player-title .scroll-text').textContent=item?.name||site.settings.playerIdleTitle||'Pick a station';
  $('#player-subtitle .scroll-text').textContent=item?(item.description||item.category):site.settings.playerIdleSubtitle||'Good music is waiting for you';
@@ -248,8 +305,14 @@ function updatePlayerUI(){
  $('#player-favorite').setAttribute('aria-label',item&&favorites.has(item.id)?'Remove from favourites':'Add current station to favourites');
  $('#shuffle').classList.toggle('active',state.shuffle);$('#repeat').classList.toggle('active',state.repeat);
  $('#shuffle').setAttribute('aria-pressed',String(state.shuffle));$('#repeat').setAttribute('aria-pressed',String(state.repeat));
- const sp=site.settings;
- const label=!item?(sp.playerReadyLabel||'READY TO PLAY'):state.loading?(sp.playerConnectingLabel||'CONNECTING'):playing?(item.mediaType==='radio'?(sp.playerLiveLabel||'ON AIR'):(sp.playerPlayingLabel||'PLAYING')):(sp.playerPausedLabel||'PAUSED');
+  const sp=site.settings;
+  /* Between the tap and the 500 ms badge the start is neither "PAUSED" nor
+     "CONNECTING": it is still ready to go. Painting PAUSED (or a spinner) in
+     that window showed a loading indicator when none was required yet. The
+     same holds after a failed start - nothing is paused, nothing ever
+     played, so offer READY again rather than a misleading PAUSED. */
+  const idle=!playing&&!state.loading&&(isLoading()&&!userPaused||state.startFailed);
+  const label=!item||idle?(sp.playerReadyLabel||'READY TO PLAY'):state.loading?(sp.playerConnectingLabel||'CONNECTING'):playing?(item.mediaType==='radio'?(sp.playerLiveLabel||'ON AIR'):(sp.playerPlayingLabel||'PLAYING')):(sp.playerPausedLabel||'PAUSED');
  $('#player-state').innerHTML=playing?'<span class="eq" aria-hidden="true"><i></i><i></i><i></i></span> '+esc(label):`<span class="live-dot"></span> ${esc(label)}`;
  $('#player-state').classList.toggle('is-live',!!playing);
  const playerEl=$('.player');if(playerEl)playerEl.classList.toggle('playing',!!playing);
@@ -259,22 +322,7 @@ function updatePlayerUI(){
  if(seekable)$('#seek').value=Math.round(audio.currentTime/audio.duration*1000); else $('#seek').value=0;
  syncCards();
  syncFs();
- if('mediaSession'in navigator){
-  try{navigator.mediaSession.playbackState=playing?'playing':'paused'}catch{}
-  if(item&&lastMetaId!==item.id){
-   lastMetaId=item.id;
-   try{
-    const art=new URL(cover,location.origin).href;
-    navigator.mediaSession.metadata=new MediaMetadata({
-      title:item.name,
-      artist:`${site.settings.brandName||'TamilAI'}${site.settings.brandSuffix||'.stream'} · ${item.category||'Tamil music'}`,
-      album:item.description||(item.mediaType==='song'?'TamilAI songs':'TamilAI live FM'),
-      artwork:[{src:art,sizes:'512x512',type:'image/jpeg'}]
-    });
-   }catch{}
-  }
-  syncPositionState(true);
- }
+ syncMediaSession(item,playing);
  updateDocumentTitle();
 }
 function startLoading(updateUi=true){
@@ -284,45 +332,93 @@ function startLoading(updateUi=true){
  // 'Connecting...' badge is only surfaced when it genuinely takes longer.
  // Only repaint on the transition: 'waiting' can fire many times per stall.
  loadingUiTimer=setTimeout(()=>{if(loadingPending&&!state.playing&&!state.loading){state.loading=true;updatePlayerUI()}},500);
- loadingTimer=setTimeout(()=>{
-   // Never tear the stream down while the page is hidden: the OS may have
-   // paused us and the toast would be invisible anyway. Re-armed on return.
-   if(document.hidden)return;
-   if(!loadingPending||state.playing)return;
-   loadingPending=false;state.loading=false;
-   audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();updatePlayerUI();
-   toast('This station is taking too long. Try again or choose another.');
- },20000);
- if(updateUi)updatePlayerUI();
+  loadingTimer=setTimeout(()=>{
+    // Never tear the stream down while the page is hidden: the OS may have
+    // paused us and the toast would be invisible anyway. Re-armed on return.
+    if(document.hidden)return;
+    if(!loadingPending||state.playing)return;
+    loadingPending=false;state.loading=false;state.startFailed=true;
+    audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();updatePlayerUI();
+    // Name the station: "this station" tells a listener nothing in a
+    // catalogue of 300. 12 s is ~4x the slowest healthy start measured
+    // (3.1 s to loadedmetadata on a cold third-party origin), and real
+    // progress re-arms the clock (see the listeners below), so only a
+    // stream that has genuinely stopped answering reaches this toast.
+    const name=current()?.name;
+    toast(name?`Couldn't start ${name} - the stream isn't responding. Try another one.`:'This stream is not responding. Try again or choose another.');
+  },12000);
+  if(updateUi)updatePlayerUI();
 }
 function stopLoading(){clearTimeout(loadingTimer);clearTimeout(loadingUiTimer);loadingPending=false;state.loading=false}
 const isLoading=()=>loadingPending;
+/* A stream that is still getting somewhere must not be declared dead: real
+   progress milestones push the start watchdog out instead. Only while a
+   start/stall is actually in flight, so normal playback is untouched. */
+['loadedmetadata','canplay'].forEach(n=>audio.addEventListener(n,()=>{if(loadingPending)startLoading(false)}));
 function loadHls(){
  if(window.Hls)return Promise.resolve(window.Hls);
  if(hlsPromise)return hlsPromise;
  hlsPromise=new Promise((resolve,reject)=>{const el=document.createElement('script');el.src='/assets/hls.min.js';el.onload=()=>resolve(window.Hls);el.onerror=()=>{hlsPromise=null;reject(new Error('HLS player failed to load'))};document.head.appendChild(el)});
  return hlsPromise;
 }
-/* The first tap on a station also pays for DNS + TLS against a host the
-   page has never talked to. Warming the two most likely origins after the
-   page settles moves that cost out of the playback path. */
-function warmStreamOrigin(){
-  const origins=[];
-  const consider=x=>{
-    if(!x||!x.streamUrl||origins.length>=2)return;
-    let o='';try{o=new URL(x.streamUrl,location.href).origin}catch{return}
-    if(!o||o===location.origin||origins.includes(o))return;
-    origins.push(o);
+/* A first tap on a station also pays for DNS + TCP + TLS against a host the
+   page has never talked to. Measured cold, that handshake alone costs 0.5-2.5
+   s before a single byte of audio arrives - it is the single biggest part of
+   FM start-up latency. The catalogue spreads across 150+ distinct stream
+   origins, so warming all of them would exhaust the socket pool; instead warm
+   the origins of the stations actually on screen, as they scroll into view. */
+const warmedOrigins=new Set([...document.querySelectorAll('link[rel="preconnect"]')].map(l=>{try{return new URL(l.href,location.href).origin}catch{return ''}}));
+let preconnectsAdded=0;
+const MAX_PRECONNECTS=20;
+function preconnectOrigin(item,force){
+  if(!item||!item.streamUrl)return;
+  let origin='';try{origin=new URL(item.streamUrl,location.href).origin}catch{return}
+  if(!origin||origin===location.origin||warmedOrigins.has(origin))return;
+  /* Scroll-driven warming is capped so an idle page does not open dozens of
+     sockets, but a tap on a specific card is never capped: that origin is
+     about to be used whatever it costs. */
+  if(!force&&preconnectsAdded>=MAX_PRECONNECTS)return;
+  warmedOrigins.add(origin);preconnectsAdded++;
+  const link=document.createElement('link');link.rel='preconnect';link.href=origin;
+  document.head.appendChild(link);
+}
+function warmStreamOrigin(root){
+  const scope=root||document;
+  const seen=new Set();
+  scope.querySelectorAll('.station-card').forEach(el=>{
+    const id=el.dataset.cardId;
+    if(!id||seen.has(id))return;
+    seen.add(id);
+    preconnectOrigin(site.items.find(x=>x.id===id));
+  });
+}
+/* Cards are re-created on every render, so keep feeding new ones to the
+   observer. Only the card roots are watched (childList) - flipping the
+   data-warm marker cannot re-trigger it. */
+function watchStreamOrigins(){
+  if(!('IntersectionObserver'in window))return;
+  const io=new IntersectionObserver(entries=>{
+    entries.forEach(e=>{
+      if(!e.isIntersecting)return;
+      preconnectOrigin(site.items.find(x=>x.id===e.target.dataset.cardId));
+    });
+  },{rootMargin:'500px 0px'});
+  const scan=()=>document.querySelectorAll('.station-card:not([data-warm])').forEach(el=>{
+    el.dataset.warm='1';io.observe(el);
+  });
+  scan();
+  const sections=$('#sections');
+  if(sections)new MutationObserver(scan).observe(sections,{childList:true,subtree:true});
+  /* Last-chance warm: hovering or touching a card starts the handshake
+     ~100-500 ms before the click handler runs, which overlaps the DNS/TLS
+     cost with the user's own reaction time. Forced, because this is exactly
+     the station that is about to be played. */
+  const warmFromEvent=e=>{
+    const card=e.target&&e.target.closest&&e.target.closest('.station-card');
+    if(card)preconnectOrigin(site.items.find(x=>x.id===card.dataset.cardId),true);
   };
-  consider(site.items.find(x=>x.mediaType==='song'));
-  consider(site.items.find(x=>x.mediaType==='radio'));
-  consider(site.items[0]);
-  const have=[...document.querySelectorAll('link[rel="preconnect"]')].map(l=>l.href);
-  for(const o of origins){
-    if(have.includes(o))continue;
-    const link=document.createElement('link');link.rel='preconnect';link.href=o;
-    document.head.appendChild(link);
-  }
+  document.addEventListener('pointerover',warmFromEvent,{capture:true,passive:true});
+  document.addEventListener('pointerdown',warmFromEvent,{capture:true,passive:true});
 }
 /* hls.js is about 600 KB. Downloading it on the first tap costs seconds of
    start delay, so it is warmed once the page is idle instead. */
@@ -332,6 +428,14 @@ function warmHls(){
  if(!site.items.some(x=>x.format==='hls'))return;
  const go=()=>{if(!window.Hls&&!hlsPromise)loadHls().catch(()=>{})};
  if('requestIdleCallback'in window)requestIdleCallback(go,{timeout:1500});else setTimeout(go,1200);
+}
+/* Chrome/Firefox differ on native HLS: Chrome answers "maybe" and really does
+   play MPEG-TS playlists, Firefox answers "" and needs hls.js. Every place
+   that decides which path to take - and every place that decides whether an
+   hls.js handle is required to call the stream "alive" - must use this same
+   test, otherwise a natively-playing station looks dead and gets rebuilt. */
+function usesHlsJs(item){
+  return !!item && item.format==='hls' && !audio.canPlayType('application/vnd.apple.mpegurl');
 }
 async function playItem(id,force=false,opts={}){
  const item=site.items.find(x=>x.id===id)||(downloads.has(id)?{id,name:downloads.get(id).name,mediaType:'song',category:'Saved offline',format:'direct',coverUrl:downloads.get(id).cover}:null);
@@ -344,24 +448,36 @@ async function playItem(id,force=false,opts={}){
  if(id===state.currentId&&!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
  else if(!(resumeId===id&&resumePosition>0&&!audio.ended))resumePosition=0;
  resumeId=id;userPaused=false;
- stopLoading();audio.pause();if(hls){hls.destroy();hls=null}
+ stopLoading();
  const sameSource=!force && id===state.currentId && !audio.ended && activeStreamUrl===item.streamUrl;
- state.currentId=id;state.playing=false;startLoading();syncCards();
- if(!sameSource)audio.removeAttribute('src');audio.load();
+ state.currentId=id;state.playing=false;state.startFailed=false;
+ /* Source first, paint second. Everything below that touches the DOM
+    (startLoading -> updatePlayerUI -> syncCards) used to run before
+    audio.src was assigned, so the network request waited on a full
+    card/title repaint. Doing it the other way round costs nothing and
+    gives the connection the whole head start. */
+ audio.pause();
+ if(hls){hls.destroy();hls=null}
+ if(!sameSource&&audio.getAttribute('src')){audio.removeAttribute('src');audio.load()}
  try {
-   if(item.format==='hls' && !audio.canPlayType('application/vnd.apple.mpegurl')){
-     const Hls=await loadHls();if(generation!==playGeneration)return;
+   if(usesHlsJs(item)){
+     /* Start the ~600 KB hls.js fetch now so it overlaps with the repaint
+        below instead of sitting in front of the source assignment. */
+     const hlsReady=loadHls();
+     startLoading();
+     const Hls=await hlsReady;if(generation!==playGeneration)return;
      if(!Hls||!Hls.isSupported())throw new Error('HLS is not supported on this browser.');
      const buf=prefs.data?12:30;
       hls=new Hls({enableWorker:true,lowLatencyMode:false,maxBufferLength:buf,backBufferLength:buf>15?15:5,maxMaxBufferLength:buf*2,startFragPrefetch:true});
-     hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&generation===playGeneration){stopLoading();state.playing=false;updatePlayerUI();toast('This stream is unavailable on your network right now.');hls.destroy();hls=null}});
+     hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&generation===playGeneration){stopLoading();state.playing=false;state.startFailed=true;updatePlayerUI();toast(`${item.name||'This stream'} is unavailable on your network right now.`);hls.destroy();hls=null}});
      hls.loadSource(item.streamUrl);hls.attachMedia(audio);activeStreamUrl=item.streamUrl;
    } else if(downloads.has(id)){
      if(!blobUrls.has(id)&&downloads.get(id).blob)blobUrls.set(id,URL.createObjectURL(downloads.get(id).blob));
      const local=blobUrls.get(id);
      if(local){audio.src=local;state.offlinePlayback=true;activeStreamUrl='blob:'+id}
      else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
-   } else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
+     startLoading();
+   } else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;startLoading();}
    if(resumePosition>0&&resumeId===id&&!sameSource){
      const target=resumePosition;
      const seekBack=()=>{audio.removeEventListener('loadedmetadata',seekBack);try{if(Number.isFinite(audio.duration)&&audio.duration>target+0.5)audio.currentTime=target}catch{}};
@@ -369,7 +485,14 @@ async function playItem(id,force=false,opts={}){
      else audio.addEventListener('loadedmetadata',seekBack);
    }
    await audio.play();
- } catch(err){if(generation!==playGeneration)return;stopLoading();state.playing=false;updatePlayerUI();toast('Unable to play this source. Try again or choose another.');}
+ } catch(err){
+   if(generation!==playGeneration)return;
+   stopLoading();state.playing=false;state.startFailed=true;updatePlayerUI();
+   const name=item.name||'This stream';
+   toast(err&&err.name==='NotAllowedError'
+     ?`Tap the play button to start ${name}.`
+     :`${name} couldn't start. Try again or choose another one.`);
+ }
 }
 /* Play/pause toggle that resumes at the paused position instead of reloading
    the source (playItem() always restarts from 0:00). */
@@ -402,7 +525,7 @@ function nextTrack(direction=1){
  else index=(index+direction+list.length)%list.length;
  playItem(list[index].id,true);
 }
-audio.addEventListener('playing',()=>{stopLoading();state.playing=true;updatePlayerUI()});
+audio.addEventListener('playing',()=>{stopLoading();state.playing=true;state.startFailed=false;updatePlayerUI()});
 audio.addEventListener('pause',()=>{if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI()});
 audio.addEventListener('waiting',()=>{if(state.currentId)startLoading(false)});
 audio.addEventListener('timeupdate',()=>{
@@ -414,7 +537,15 @@ audio.addEventListener('timeupdate',()=>{
 audio.addEventListener('loadedmetadata',updatePlayerUI);
 let resizeTimer;addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{applyScrollingText();setupTicker()},160)});
 addEventListener('orientationchange',()=>setTimeout(()=>{applyScrollingText();setupTicker()},260));
-audio.addEventListener('error',()=>{if(state.currentId && audio.currentSrc){stopLoading();state.playing=false;updatePlayerUI();toast('Stream unavailable right now. Try again later.')}});
+audio.addEventListener('error',()=>{
+ if(!(state.currentId&&audio.currentSrc))return;
+ stopLoading();state.playing=false;state.startFailed=true;updatePlayerUI();
+ const name=current()?.name||'This stream';
+ const code=audio.error?audio.error.code:0;
+ toast(code===2?`${name} lost its connection. Try again in a moment.`
+      :code===4?`${name} isn't responding - the stream may be offline.`
+      :`${name} couldn't be played. Try another one.`);
+});
 audio.addEventListener('ended',()=>{stopLoading();state.playing=false;if(state.repeat)playItem(state.currentId,true);else if(current()?.mediaType==='song'&&autoplayOn())nextTrack(1);else updatePlayerUI()});
 $('#player-play').addEventListener('click',togglePlay);
 $('#hero-play').addEventListener('click',()=>{const first=site.items.filter(x=>x.featured).sort((a,b)=>(a.featuredRank??100)-(b.featuredRank??100))[0]||site.items[0];if(first)playItem(first.id);else toast('No stations have been published yet.')});
@@ -452,6 +583,9 @@ async function fetchSite(isUpdate=false){
   if(!data)throw new Error('The local content adapter is unavailable.');
   const old=current();site=data;itemNameMap=null;applyAccess(data);const newer=current();
   if(old&&(!newer||old.streamUrl!==newer.streamUrl)){++playGeneration;audio.pause();if(hls){hls.destroy();hls=null}audio.removeAttribute('src');audio.load();state.currentId=null;stopLoading();toast('This station was updated. Choose it again to listen.')}
+  // A no-op refresh must not touch the DOM: re-setting #sections would abort
+  // every thumbnail that is still in flight.
+  if(isUpdate&&renderSignature()===lastRenderSignature)return;
   brand();render();
  }catch(error){console.error('[TamilAI site] Could not load published content.',error);if(!isUpdate)$('#sections').innerHTML=empty('Could not load the collection','Check your connection and refresh.');}
 }
@@ -1133,8 +1267,9 @@ function syncCards(){
   const cards=document.querySelectorAll('.station-card');
   for(const el of cards){
     const id=el.dataset.cardId,yes=id===state.currentId&&state.playing;
-    if(el.classList.contains('is-playing')===yes&&el.classList.contains('is-current')===(id===state.currentId))continue;
-    el.classList.toggle('is-playing',yes);el.classList.toggle('is-current',id===state.currentId);
+    const loading=id===state.currentId&&state.loading&&!state.playing;
+    if(el.classList.contains('is-playing')===yes&&el.classList.contains('is-current')===(id===state.currentId)&&el.classList.contains('is-loading')===loading)continue;
+    el.classList.toggle('is-playing',yes);el.classList.toggle('is-current',id===state.currentId);el.classList.toggle('is-loading',loading);
     const btn=el.querySelector('[data-play]'),face=el.querySelector('.card-play');
     if(btn)btn.setAttribute('aria-label',`${yes?'Pause':'Play'} ${itemNames.get(id)||''}`);
     if(face)face.innerHTML=icon(yes?'pause':'play');
@@ -1300,12 +1435,32 @@ async function requestWakeLock(){
 function releaseWakeLock(){try{wakeLock&&wakeLock.release()}catch{}wakeLock=null}
 
 /* ---------- steady stream: gentle reconnect instead of dead air ---------- */
-let reconnectAttempts=0,reconnectTimer=null;
+let reconnectAttempts=0,reconnectTimer=null,pendingReconnect=false;
+/* True only when the element is still genuinely attached to this item's
+   stream and has something buffered. That is what tells us a cheap play()
+   nudge can fix the stall — otherwise only a rebuild will. */
+function mediaAlive(item){
+  if(!item||audio.ended)return false;
+  if(!activeStreamUrl||activeStreamUrl!==item.streamUrl)return false;
+  if(!(audio.currentSrc||audio.src))return false;
+  /* Only demand an hls.js handle when hls.js is what is driving the element.
+     Chrome plays HLS natively, so hls is legitimately null there - treating
+     that as "dead" made every unlock/network blip tear the stream down and
+     restart it from zero. */
+  if(usesHlsJs(item)&&!hls)return false;
+  return audio.readyState>=2||audio.buffered.length>0||audio.currentTime>0;
+}
+function nudgePlayback(item,onFail){
+  try{
+    const p=audio.play();
+    if(p&&typeof p.catch==='function')p.catch(()=>{if(typeof onFail==='function')onFail()});
+  }catch{if(typeof onFail==='function')onFail()}
+}
 function scheduleReconnect(reason){
   if(!state.currentId)return;
   if(!state.playing&&!loadingPending)return;
   interrupted=true;
-  if(reconnectAttempts>=3){toast('This station is offline for now. Try another one.');return}
+  if(reconnectAttempts>=3){if(!document.hidden)toast('This station is offline for now. Try another one.');return}
   reconnectAttempts++;
   clearTimeout(reconnectTimer);
   const wait=1200*reconnectAttempts;
@@ -1314,7 +1469,19 @@ function scheduleReconnect(reason){
     const item=current();if(!item)return;
     if(userPaused)return;
     if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
-    if(item.format!=='hls'&&!audio.ended&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl){const p=audio.play();if(p&&typeof p.catch==='function')p.catch(()=>playItem(item.id,true,{resume:true}));return}
+    // Backgrounded: the OS may already have paused us and a full rebuild is
+    // heard as a stutter or a restart when the app is unlocked. Nudge the
+    // live element and park the real repair for the moment we are visible.
+    if(document.hidden){
+      pendingReconnect=true;
+      if(mediaAlive(item))nudgePlayback(item);
+      return;
+    }
+    // Direct streams have always been repaired with a play() nudge first; HLS
+    // used to be torn down immediately, which is audible as a restart. Give
+    // HLS one gentle try too, then fall back to the rebuild.
+    const gentle=item.format!=='hls'||reconnectAttempts<=1;
+    if(gentle&&mediaAlive(item)){nudgePlayback(item,()=>playItem(item.id,true,{resume:true}));return}
     playItem(item.id,true,{resume:true});
   },wait);
   if(reason==='stalled'&&!document.hidden)toast('Reconnecting to keep the music going…');
@@ -1328,12 +1495,13 @@ audio.addEventListener('error',()=>{if(state.currentId&&audio.currentSrc&&state.
 function resumePlayback(){
   if(!state.currentId)return;
   const item=current();if(!item)return;
-  reconnectAttempts=0;clearTimeout(reconnectTimer);userPaused=false;
+  reconnectAttempts=0;clearTimeout(reconnectTimer);pendingReconnect=false;userPaused=false;
   if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
-  const sameSrc=item.format!=='hls'&&(audio.currentSrc||audio.src)&&activeStreamUrl===item.streamUrl;
-  if(sameSrc&&!audio.ended){
-    const p=audio.play();
-    if(p&&typeof p.catch==='function')p.catch(()=>playItem(item.id,true,{resume:true}));
+  // Still attached to this stream: nudge it back to life. Unconditional
+  // playItem() here used to rebuild HLS from scratch on every unlock, which
+  // is what made the audio jump back to the start of the segment.
+  if(mediaAlive(item)){
+    nudgePlayback(item,()=>playItem(item.id,true,{resume:true}));
     return;
   }
   playItem(item.id,true,{resume:true});
@@ -1379,10 +1547,20 @@ function refreshContent(){
 }
 let hiddenSince=0;
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden){hiddenSince=Date.now();releaseWakeLock();saveNowPlaying();}
+  if(document.hidden){
+    hiddenSince=Date.now();releaseWakeLock();saveNowPlaying();
+    // Freeze the decorative CSS animations (hero blur drift, per-card
+    // marquees, ticker) so a backgrounded tab on Android stops burning CPU.
+    document.documentElement.classList.add('page-hidden');
+  }
   else{
+    document.documentElement.classList.remove('page-hidden');
     updatePlayerUI();
-    if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();refreshContent()}
+    // Repair the stream first — that is what the listener came back for.
+    if(pendingReconnect){pendingReconnect=false;resumePlayback()}
+    // Content refresh is not urgent: give the audio a moment to settle and
+    // never kick off DOM work for a tab that is being hidden again.
+    if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();setTimeout(()=>{if(!document.hidden)refreshContent()},900)}
     if(pendingGate){pendingGate=false;openLogin();toast('That was your 30-second preview. Sign in to keep the music going.');return}
     if(pendingAdBreak){pendingAdBreak=false;showAdBreak()}
     else if(adRunning&&adEndsAt&&Date.now()>=adEndsAt)endAdBreak(adResumeOnEnd);
@@ -1394,6 +1572,10 @@ document.addEventListener('visibilitychange',()=>{
     if(prefs.wake&&state.playing)requestWakeLock();
   }
 });
+/* A tab can be opened straight into the background (restored session, Android
+   handing the app off). visibilitychange never fires for that initial state,
+   so the animation freeze has to be applied here as well. */
+if(document.hidden){hiddenSince=Date.now();document.documentElement.classList.add('page-hidden')}
 addEventListener('pagehide',saveNowPlaying);
 
 /* ---------- wiring for the new surfaces ---------- */
@@ -1655,7 +1837,13 @@ function startFeaturedRotation(){
     host.querySelector('.hero-content')?.appendChild(tag);
   }
   clearInterval(heroTimer);
-  heroTimer=setInterval(()=>{if(!document.hidden&&state.playing!==undefined)apply()},5000);
+  heroTimer=setInterval(()=>{
+    // Never swap (and therefore never download) a cover while the page is in
+    // the background or the stream is buffering: those requests compete with
+    // the thumbnails and with the audio for the same connection.
+    if(document.hidden||loadingPending||host.hidden)return;
+    apply();
+  },5000);
 }
 
 /* ---------- avatar from the member's email ---------- */
@@ -2216,9 +2404,10 @@ async function boot(){
  document.querySelectorAll('[data-set-tab]').forEach(b=>{if(!b.dataset.bound){b.dataset.bound='1'}});
  try{await hydrateDownloads()}catch{}
  await fetchSite();
- restoreNowPlaying();
- warmStreamOrigin();
- warmHls();
+  restoreNowPlaying();
+  warmStreamOrigin();
+  watchStreamOrigins();
+  warmHls();
  startFeaturedRotation();
  paintAvatar();
  paintHelp();
@@ -2237,6 +2426,22 @@ function refreshAdminUnlock(){
 }
 window.addEventListener('focus',refreshAdminUnlock);
 window.addEventListener('storage',e=>{if(e.key==='adminSession'||e.key==='tamilAIStream_user')refreshAdminUnlock()});
+/* The service worker is what actually makes a second visit instant: it keeps a
+   client-side copy of the covers and of the code, so thumbnails no longer wait
+   on the network at all (and cross-origin station artwork, which the HTTP
+   cache policy cannot reach, is covered too). It registers only after the
+   page has fully loaded so it never competes with first paint, the first
+   scroll or the audio stream. No controllerchange reload is wired up here on
+   purpose — reloading the page would cut the audio. */
+function registerServiceWorker(){
+  if(!('serviceWorker'in navigator))return;
+  if(location.protocol!=='https:'&&location.hostname!=='localhost'&&location.hostname!=='127.0.0.1')return;
+  const go=()=>{try{navigator.serviceWorker.register('/sw.js').catch(()=>{})}catch{}};
+  if(document.readyState==='complete')setTimeout(go,2000);
+  else window.addEventListener('load',()=>setTimeout(go,2000),{once:true});
+}
+registerServiceWorker();
+
 boot();
 window.addEventListener('tamilAIStream-content-synced',()=>fetchSite(true));
 window.addEventListener('storage',e=>{if(e.key==='tamilAIStream_contentPulse')refreshContent()});
