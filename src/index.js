@@ -10,6 +10,12 @@ import {
   handleAIToolsTest
 } from './ai-tools-handler.js';
 import attachedBuilderSeed from './builder-seed.js';
+import {
+  handleListenersEventPost,
+  handleListenersLiveGet,
+  handleListenersDashboardGet,
+  handleListenersSummaryGet,
+} from './listeners-handler.js';
 
 // ============================================================================
 // ADMIN SECURITY — HMAC-signed tokens, two-step verification, audit logging
@@ -2521,32 +2527,33 @@ async function handleAttachedBuilderSettings(request, env) {
   }
 }
 
-async function handleAttachedBuilderAnalytics(env) {
+async function handleAttachedBuilderAnalytics(env, request) {
   try {
-    const [manifest, aggregateResponse, realtimeResponse, helpObject] = await Promise.all([
+    const [manifest, helpObject, draft, dashboardResponse] = await Promise.all([
       loadRawContentManifest(env),
-      handleAnalyticsAggregateGet(env),
-      handleAnalyticsRealtimeGet(env),
       env.MEDIA_BUCKET.get('builder-help-inbox.json'),
+      readAttachedBuilderState(env).catch(() => null),
+      handleListenersDashboardGet(env, request ? request.url : 'https://worker.internal/api/listeners/dashboard'),
     ]);
-    const aggregate = await aggregateResponse.json();
-    const realtime = await realtimeResponse.json();
+    const dashboard = await dashboardResponse.json();
+    if (dashboard.error) throw new Error(dashboard.error);
     const helpTickets = helpObject ? JSON.parse(await helpObject.text()) : [];
-    const now = new Date();
-    const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const rawResponse = await handleAnalyticsRawGet(env, `https://worker.internal/api/analytics/raw?from=${midnight}&limit=5000`);
-    const rawEvents = await rawResponse.json();
     const liveSongs = (manifest.data?.songs || []).filter(item => item.enabled !== false && item.status !== 'inactive').length;
     const liveStations = (manifest.data?.stations || []).filter(item => item.enabled !== false && item.status !== 'inactive').length;
+    const draftBody = draft && draft.draft ? draft.draft : {};
     return json({
+      ...dashboard,
       summary: {
+        ...dashboard.summary,
         songs: liveSongs,
         stations: liveStations,
-        members: Number(aggregate.uniqueUsers) || 0,
-        online: Number(realtime.activeUsers) || 0,
-        playsToday: Array.isArray(rawEvents) ? rawEvents.filter(event => ['song_play', 'fm_play'].includes(event.event)).length : 0,
-        secondsToday: 0,
+        members: dashboard.summary.registeredUsers,
+        online: dashboard.summary.online,
+        playsToday: dashboard.summary.playsToday,
+        secondsToday: dashboard.summary.secondsToday,
         helpOpen: Array.isArray(helpTickets) ? helpTickets.filter(ticket => ticket.status !== 'answered').length : 0,
+        sections: Array.isArray(draftBody.customSections) ? draftBody.customSections.length : 0,
+        upcoming: Array.isArray(draftBody.upcoming) ? draftBody.upcoming.length : 0,
       },
     });
   } catch (error) {
@@ -2555,32 +2562,7 @@ async function handleAttachedBuilderAnalytics(env) {
 }
 
 async function handleAttachedBuilderListeners(env) {
-  try {
-    const [aggregateResponse, realtimeResponse] = await Promise.all([
-      handleAnalyticsAggregateGet(env),
-      handleAnalyticsRealtimeGet(env),
-    ]);
-    const aggregate = await aggregateResponse.json();
-    const realtime = await realtimeResponse.json();
-    const active = [
-      ...(realtime.songs || []).map(item => ({ currentSong: item.title || 'Song', playing: true, status: 'online' })),
-      ...(realtime.fms || []).map(item => ({ currentSong: item.name || 'Radio station', playing: true, status: 'online' })),
-    ];
-    return json({
-      listeners: active,
-      feed: [],
-      counts: {
-        online: Number(realtime.activeUsers) || 0,
-        playing: active.length,
-        members: Number(aggregate.uniqueUsers) || 0,
-        loggedOut: 0,
-        guests: 0,
-      },
-      updatedAt: new Date().toISOString(),
-    });
-  } catch (error) {
-    return json({ error: error.message }, 500);
-  }
+  return handleListenersLiveGet(env);
 }
 
 async function handlePublicHelpSubmission(request, env) {
@@ -2954,7 +2936,7 @@ export default {
       if (url.pathname === '/api/admin/analytics' && request.method === 'GET') {
         const auth = await requireAdminAuth(request, env);
         if (!auth.authorized) return json({ error: auth.error }, 401);
-        return handleAttachedBuilderAnalytics(env);
+        return handleAttachedBuilderAnalytics(env, request);
       }
       if (url.pathname === '/api/admin/listeners' && request.method === 'GET') {
         const auth = await requireAdminAuth(request, env);
@@ -3128,6 +3110,21 @@ export default {
       }
       if (url.pathname === '/api/analytics/reset' && request.method === 'POST') {
         return handleAnalyticsResetPost(env);
+      }
+
+      // Listener analytics — event ingestion is public, the read APIs are admin only
+      if (url.pathname === '/api/listeners/event' && request.method === 'POST') {
+        return handleListenersEventPost(request, env);
+      }
+      if (url.pathname === '/api/listeners/live' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleListenersLiveGet(env);
+      }
+      if (url.pathname === '/api/listeners/dashboard' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleListenersDashboardGet(env, url);
       }
 
       if (request.method === 'OPTIONS') {

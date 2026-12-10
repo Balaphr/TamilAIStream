@@ -734,10 +734,12 @@ function fmtDuration(seconds){
   if(m) return `${m}m ${s%60}s`;
   return `${s}s`;
 }
-function ago(iso){
-  if(!iso)return '—';
-  const diff=Date.now()-Date.parse(iso);
-  if(!Number.isFinite(diff))return '—';
+function ago(value){
+  if(!value&&value!==0)return '—';
+  const stamp=typeof value==='number'?value:Date.parse(value);
+  if(!Number.isFinite(stamp))return '—';
+  const diff=Date.now()-stamp;
+  if(diff<0)return 'just now';
   const mins=Math.round(diff/60000);
   if(mins<1)return 'just now';
   if(mins<60)return `${mins} min ago`;
@@ -746,47 +748,160 @@ function ago(iso){
   const days=Math.round(hours/24);
   return days===1?'yesterday':`${days} days ago`;
 }
+/* Listener dashboard filters. Empty string means "everything", so the API
+   never has to guess what an absent parameter means. */
+const listenerFilters={from:'',to:'',uid:'',contentId:'',sid:'',type:'',q:'',limit:100};
+function listenerQueryString(){
+  const params=new URLSearchParams();
+  for(const [key,value] of Object.entries(listenerFilters)){
+    if(value===''||value===null||value===undefined)continue;
+    params.set(key,String(value));
+  }
+  return params.toString();
+}
+function readListenerFilters(){
+  const host=$('#listener-history');if(!host)return;
+  const read=id=>{const el=host.querySelector(`#${id}`);return el?el.value.trim():''};
+  listenerFilters.from=read('lf-from');
+  listenerFilters.to=read('lf-to');
+  listenerFilters.uid=read('lf-user');
+  listenerFilters.contentId=read('lf-content');
+  listenerFilters.sid=read('lf-session');
+  listenerFilters.type=read('lf-type');
+  listenerFilters.q=read('lf-q');
+}
+function clearListenerFilters(){
+  Object.assign(listenerFilters,{from:'',to:'',uid:'',contentId:'',sid:'',type:'',q:''});
+}
+function dateInputValue(ms){
+  if(!ms)return '';
+  const d=new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+function filterBar(data){
+  const users=(data.users||[]).filter(u=>u.uid||u.id).map(u=>`<option value="${esc(u.uid||u.id)}">${esc(u.name||u.email||u.id)}</option>`).join('');
+  const content=(data.topItems||[]).map(it=>`<option value="${esc(it.contentId)}">${esc(it.name)}</option>`).join('');
+  const types=['session_start','session_end','presence','play_start','play_progress','play_end','search','login','logout']
+    .map(t=>`<option value="${t}"${listenerFilters.type===t?' selected':''}>${t.replace(/_/g,' ')}</option>`).join('');
+  const active=[listenerFilters.from,listenerFilters.to,listenerFilters.uid,listenerFilters.contentId,listenerFilters.sid,listenerFilters.type,listenerFilters.q].some(v=>v);
+  return `<div class="filter-bar">
+    <label><span>From</span><input type="date" id="lf-from" value="${esc(listenerFilters.from)}"></label>
+    <label><span>To</span><input type="date" id="lf-to" value="${esc(listenerFilters.to)}"></label>
+    <label><span>Member</span><select id="lf-user"><option value="">Everyone</option>${users}</select></label>
+    <label><span>Song / station</span><select id="lf-content"><option value="">Everything</option>${content}</select></label>
+    <label><span>Session</span><input type="text" id="lf-session" placeholder="s_…" value="${esc(listenerFilters.sid)}"></label>
+    <label><span>Event</span><select id="lf-type"><option value="">All events</option>${types}</select></label>
+    <label class="grow"><span>Search</span><input type="search" id="lf-q" placeholder="Track, station or query" value="${esc(listenerFilters.q)}"></label>
+    <div class="filter-actions">
+      <button type="button" class="button button-solid compact" data-listener-apply>Apply</button>
+      <button type="button" class="button button-outline compact" data-listener-reset${active?'':' disabled'}>Reset</button>
+    </div>
+  </div>`;
+}
+function guestRow(g){
+  return `<tr data-guest-row="${esc(g.id)}">
+    <td><div class="user-cell"><span class="presence ${g.online?'on':''}" title="${g.online?'Online now':'Offline'}"></span><span class="guest-chip">G</span><div><b>${esc(g.id)}</b><small>${g.online?'on the site now':`last seen ${ago(g.lastSeenAt)}`}</small></div></div></td>
+    <td>${fmtDuration(g.seconds)}</td>
+    <td>${g.plays}<small class="faint"> ${g.songPlays} songs · ${g.fmPlays} FM</small></td>
+    <td class="last-song">${g.lastPlayedName?`<b>${esc(g.lastPlayedName)}</b><small>${ago(g.lastPlayedAt)}</small>`:'<span class="faint">Nothing yet</span>'}</td>
+    <td>${g.searches}</td>
+    <td>${g.sessions}</td>
+    <td>${g.online?'<span class="badge-live">Online</span>':`<span class="badge-off">Seen ${ago(g.lastSeenAt)}</span>`}</td>
+  </tr>`;
+}
+function historyRow(ev){
+  const who=ev.kind==='member'?(ev.name||ev.uid||'Member'):`Guest ${String(ev.vid||'').slice(0,6)}`;
+  const what=ev.type==='search'?ev.query
+    :ev.type==='play_start'?ev.title
+    :ev.type==='play_progress'?`${(ev.deltaMs/1000).toFixed(1)}s of ${ev.title||ev.contentId||'listening'}`
+    :ev.type==='play_end'?(ev.title||ev.contentId||'')
+    :ev.type==='presence'?(ev.contentId?`listening to ${ev.title||ev.contentId}`:`browsing ${ev.page||''}`)
+    :ev.page||'';
+  return `<tr>
+    <td>${ago(ev.ts)}</td>
+    <td><span class="pill ${ev.kind==='member'?'':'muted'}">${ev.kind==='member'?'Member':'Guest'}</span> ${esc(who)}</td>
+    <td><span class="feed-chip">${esc(ev.type.replace(/_/g,' '))}</span></td>
+    <td class="last-song">${what?`<b>${esc(what)}</b>`:'<span class="faint">—</span>'}</td>
+    <td class="faint mono">${esc(ev.sid||'')}</td>
+  </tr>`;
+}
 async function renderListeners(){
-  let host=$('#listeners-content');if(!host)return;
-  host.innerHTML='<div id="live-board"><p class="empty-note">Connecting to the live board…</p></div><div id="listener-history"><p class="empty-note">Loading listener data…</p></div>';
+  const host=$('#listeners-content');if(!host)return;
+  if(!host.dataset.built){
+    host.dataset.built='1';
+    host.innerHTML='<div id="live-board"><p class="empty-note">Connecting to the live board…</p></div><div id="listener-history"><p class="empty-note">Loading listener data…</p></div>';
+  }
   startLiveBoard();
-  host=document.getElementById('listener-history');
-  let data;
-  try{data=await api('/api/admin/analytics')}
-  catch(e){host.innerHTML=`<p class="empty-note">${esc(e.message)}</p>`;return}
-  const m=data.summary;
+  const panel=document.getElementById('listener-history');
+  if(!panel)return;
+  panel.innerHTML='<p class="empty-note">Loading listener data…</p>';
+  let overview,dash;
+  try{
+    [overview,dash]=await Promise.all([
+      api('/api/admin/analytics'),
+      api(`/api/listeners/dashboard?${listenerQueryString()}`)
+    ]);
+  }catch(e){panel.innerHTML=`<p class="empty-note">${esc(e.message)}</p>`;return}
+  const m=overview.summary||{};
   const cards=[
-    ['Songs on the website',m.songs,'recordings','music'],
-    ['FM stations live',m.stations,'radio channels','radio'],
-    ['Members',m.members,`${m.subsActive} on a paid plan`,'disc'],
-    ['Online right now',m.online,`${m.activeMembers} members · ${m.activeGuests} guests`,'spark'],
-    ['Played today',m.playsToday,`${fmtDuration(m.secondsToday)} listened`,'upload'],
-    ['Member listening',fmtDuration(m.memberSeconds),`${m.memberPlays} plays in total`,'heart'],
-    ['Guest listening',fmtDuration(m.guestSeconds),`${m.guestPlays} plays in total`,'eye'],
-    ['Open help messages',m.helpOpen,'waiting in the inbox','settings']
+    ['Songs on the website',m.songs??'—','recordings published','music'],
+    ['FM stations live',m.stations??'—','radio channels','radio'],
+    ['Registered members',m.registeredUsers??'—',`${m.subsActive||0} on a paid plan`,'disc'],
+    ['Guest listeners',m.knownGuests??'—',`${m.activeGuests||0} here now`,'eye'],
+    ['Online right now',m.online??0,`${m.activeMembers||0} members · ${m.activeGuests||0} guests`,'spark'],
+    ['Played today',m.playsToday??0,`${fmtDuration(m.secondsToday||0)} listened`,'upload'],
+    ['Member listening',fmtDuration(m.memberSeconds||0),`${m.memberPlays||0} plays in total`,'heart'],
+    ['Guest listening',fmtDuration(m.guestSeconds||0),`${m.guestPlays||0} plays in total`,'eye'],
+    ['Open help messages',m.helpOpen??'—','waiting in the inbox','settings']
   ];
-  const rows=data.users.length?data.users.map(u=>`<tr data-user-row="${esc(u.id)}">
-      <td><div class="user-cell"><span class="presence ${u.active?'on':''}" title="${u.active?'Online now':'Offline'}"></span><img src="${esc(u.avatarUrl||'')}" alt=""><div><b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></div></td>
-      <td><span class="pill ${u.plan==='free'?'muted':''}">${esc(u.plan)}</span></td>
+  const users=dash.users||[];
+  const guests=dash.guests||[];
+  const rows=users.length?users.map(u=>`<tr data-user-row="${esc(u.id)}">
+      <td><div class="user-cell"><span class="presence ${u.online?'on':''}" title="${u.online?'Online now':'Offline'}"></span><img src="${esc(u.avatarUrl||'')}" alt=""><div><b>${esc(u.name||'Unnamed listener')}</b><small>${esc(u.email||u.id)}</small></div></div></td>
+      <td><span class="pill ${u.plan?'':'muted'}">${esc(u.plan||'free')}</span></td>
       <td>${fmtDuration(u.seconds)}</td>
-      <td>${u.plays}</td>
+      <td>${u.plays}<small class="faint"> ${u.songPlays} songs · ${u.fmPlays} FM</small></td>
       <td class="last-song">${u.lastPlayedName?`<b>${esc(u.lastPlayedName)}</b><small>${ago(u.lastPlayedAt)}</small>`:'<span class="faint">Nothing yet</span>'}</td>
-      <td>${u.active?'<span class="badge-live">Online</span>':`<span class="badge-off">${u.loggedOutAt?`Signed out ${ago(u.loggedOutAt)}`:`Seen ${ago(u.lastSeenAt||u.lastLoginAt)}`}</span>`}</td>
-    </tr>`).join(''):'<tr><td colspan="6"><p class="empty-note">No member accounts yet. Share the website to get your first listeners.</p></td></tr>';
-  const top=data.topItems.length?data.topItems.map((it,i)=>`<div class="top-row"><span class="top-num">${i+1}</span><div><b>${esc(it.name)}</b><small>${esc(it.mediaType==='song'?'Song':'Radio')} · ${ago(it.lastAt)}</small></div><span class="top-plays">${it.plays}×<small>${fmtDuration(it.seconds)}</small></span></div>`).join(''):'<p class="empty-note">Nothing has been played yet.</p>';
-  const maxDay=Math.max(1,...data.days.map(d=>d.seconds));
-  const chart=data.days.length?data.days.map(d=>`<div class="day-bar" title="${d.date}: ${fmtDuration(d.seconds)}"><i style="height:${Math.max(4,Math.round(d.seconds/maxDay*100))}%"></i><small>${d.date.slice(5)}</small></div>`).join(''):'<p class="empty-note">Listening data appears here after the first play.</p>';
-  host.innerHTML=`
+      <td>${u.online?'<span class="badge-live">Online</span>':`<span class="badge-off">${u.loggedOutAt?`Signed out ${ago(u.loggedOutAt)}`:`Seen ${ago(u.lastSeenAt)}`}</span>`}</td>
+    </tr>`).join('')
+    :'<tr><td colspan="6"><p class="empty-note">No member accounts have visited yet. Share the website to get your first listeners.</p></td></tr>';
+  const guestRows=guests.length?guests.map(guestRow).join('')
+    :'<tr><td colspan="7"><p class="empty-note">No guest visitors yet. Everyone who arrives without signing in will be listed here under a random code.</p></td></tr>';
+  const top=(dash.topItems||[]).length?dash.topItems.map((it,i)=>`<div class="top-row"><span class="top-num">${i+1}</span><div><b>${esc(it.name)}</b><small>${esc(it.mediaType==='song'?'Song':'Radio')} · ${it.listeners} listener${it.listeners===1?'':'s'} · ${ago(it.lastAt)}</small></div><span class="top-plays">${it.plays}×<small>${fmtDuration(it.seconds)}</small></span></div>`).join('')
+    :'<p class="empty-note">Nothing has been played yet.</p>';
+  const days=dash.days||[];
+  const maxDay=Math.max(1,...days.map(d=>d.seconds));
+  const chart=days.length?days.map(d=>`<div class="day-bar" title="${d.date}: ${fmtDuration(d.seconds)} · ${d.plays} plays"><i style="height:${Math.max(4,Math.round(d.seconds/maxDay*100))}%"></i><small>${d.date.slice(5)}</small></div>`).join('')
+    :'<p class="empty-note">Listening data appears here after the first play.</p>';
+  const searches=(dash.recentSearches||[]);
+  const searchList=searches.length?searches.map(s=>`<div class="top-row"><div><b>${esc(s.q)}</b><small>${esc(s.by||'Someone')} · ${s.kind==='member'?'member':'guest'}</small></div><span class="top-plays">${ago(s.at)}</span></div>`).join('')
+    :'<p class="empty-note">Searches appear here as soon as someone looks for something.</p>';
+  const history=(dash.history||[]);
+  const historyRows=history.length?history.map(historyRow).join('')
+    :'<tr><td colspan="5"><p class="empty-note">No events match these filters yet.</p></td></tr>';
+  panel.innerHTML=`
     <div class="stats-grid">${cards.map(([label,value,sub,ic])=>`<div class="stat"><div class="stat-top"><span>${label}</span>${icon(ic)}</div><strong>${value}</strong><small>${sub}</small></div>`).join('')}</div>
-    <div class="design-panel"><div class="panel-top"><div><h2>Member listening</h2><p>Everyone with an account, sorted by time listened. The green dot means they are on the site right now.</p></div><span class="panel-icon">◉</span></div>
-      <div class="table-scroll"><table class="listener-table"><thead><tr><th>LISTENER</th><th>PLAN</th><th>TIME LISTENED</th><th>PLAYS</th><th>LAST SONG</th><th>STATUS</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${filterBar(dash)}
+    <div class="split-two">
+      <div class="design-panel"><div class="panel-top"><div><h2>Registered listeners</h2><p>Accounts only. Sorted by time listened; the green dot means they are on the site right now.</p></div><span class="panel-icon">◉</span></div>
+        <div class="table-scroll"><table class="listener-table"><thead><tr><th>LISTENER</th><th>PLAN</th><th>TIME LISTENED</th><th>PLAYS</th><th>LAST SONG</th><th>STATUS</th></tr></thead><tbody>${rows}</tbody></table></div>
+      </div>
+      <div class="design-panel"><div class="panel-top"><div><h2>Guest listeners</h2><p>Anyone who arrived without an account. They are identified only by a random code — no name, no e-mail.</p></div><span class="panel-icon">◉</span></div>
+        <div class="table-scroll"><table class="listener-table"><thead><tr><th>GUEST</th><th>TIME LISTENED</th><th>PLAYS</th><th>LAST HEARD</th><th>SEARCHES</th><th>SESSIONS</th><th>STATUS</th></tr></thead><tbody>${guestRows}</tbody></table></div>
+      </div>
     </div>
     <div class="split-two">
-      <div class="design-panel"><div class="panel-top"><div><h2>Most played</h2><p>Top items across members and guests.</p></div></div>${top}</div>
+      <div class="design-panel"><div class="panel-top"><div><h2>Most played</h2><p>Top items across members and guests, with how many distinct people reached them.</p></div></div>${top}</div>
       <div class="design-panel"><div class="panel-top"><div><h2>Last three weeks</h2><p>Minutes listened per day.</p></div></div><div class="day-chart">${chart}</div></div>
     </div>
-    <p class="fine-print">Counts are aggregated on this server only: plays, seconds, last track and last seen. No IP addresses or personal data leave the studio.</p>`;
-  bindImages(host);
+    <div class="split-two">
+      <div class="design-panel"><div class="panel-top"><div><h2>Recent searches</h2><p>What people typed into the search box.</p></div></div>${searchList}</div>
+      <div class="design-panel"><div class="panel-top"><div><h2>Activity history</h2><p>Every recorded event, newest first. Use the filters above to narrow it to one person, track or session.</p></div><span class="faint">${dash.historyTotal||0} matching</span></div>
+        <div class="table-scroll"><table class="listener-table"><thead><tr><th>WHEN</th><th>WHO</th><th>EVENT</th><th>DETAIL</th><th>SESSION</th></tr></thead><tbody>${historyRows}</tbody></table></div>
+      </div>
+    </div>
+    <p class="fine-print">Everything on this page is counted on our own server from events the site sends after a visitor accepts the privacy notice. Guests are never identified beyond a random code, passwords and payment details are never collected, and only this studio account can open this dashboard.</p>`;
+  bindImages(panel);
 }
 
 /* =========================================================================
@@ -817,6 +932,10 @@ async function renderHelp(){
 }
 document.addEventListener('click',async e=>{
   const refresh=e.target.closest('#listeners-refresh');if(refresh){renderListeners();return}
+  const applyFilter=e.target.closest('[data-listener-apply]');
+  if(applyFilter){readListenerFilters();await renderListeners();notify('Filters applied.');return}
+  const resetFilter=e.target.closest('[data-listener-reset]');
+  if(resetFilter){clearListenerFilters();await renderListeners();notify('Filters cleared.');return}
   const hrefresh=e.target.closest('#help-refresh');if(hrefresh){renderHelp();return}
   const st=e.target.closest('[data-ticket-status]');
   if(st){
@@ -1495,35 +1614,42 @@ function renderStudioSettings(){
 async function paintLiveBoard(){
   const host=document.getElementById('live-board');if(!host)return;
   let d;
-  try{d=await api('/api/admin/listeners')}catch(e){host.innerHTML=`<p class="empty-note">${esc(e.message)}</p>`;return}
-  const rows=(d.listeners||[]).length?(d.listeners||[]).map(u=>`<tr>
-      <td><div class="user-cell"><span class="presence ${u.onlineNow?'on':''}"></span><img src="${esc(u.avatarUrl||'')}" alt=""><div><b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></div></td>
-      <td>${u.currentSong?`<b>${esc(u.currentSong)}</b><small>${u.playing?'<span class="badge-live">Playing</span>':'paused'}</small>`:'<span class="faint">Not playing</span>'}</td>
-      <td>${u.nextSong?esc(u.nextSong):'<span class="faint">—</span>'}</td>
-      <td>${u.lastSearch?`<span class="feed-chip">🔍 ${esc(u.lastSearch)}</span>`:'<span class="faint">—</span>'}</td>
-      <td>${u.lastChat?`<span class="feed-chip">💬 ${esc(u.lastChat)}</span>`:'<span class="faint">—</span>'}</td>
+  try{d=await api('/api/listeners/live')}catch(e){host.innerHTML=`<p class="empty-note">${esc(e.message)}</p>`;return}
+  const members=d.members||[],guests=d.guests||[];
+  const everyone=[...members,...guests].sort((a,b)=>b.lastSeen-a.lastSeen);
+  const rows=everyone.length?everyone.map(u=>`<tr>
+      <td><div class="user-cell"><span class="presence ${u.online?'on':''}"></span>${u.avatar?`<img src="${esc(u.avatar)}" alt="">`:`<span class="guest-chip">${u.kind==='member'?'M':'G'}</span>`}<div><b>${esc(u.name||'Guest')}</b><small>${esc(u.kind==='member'?(u.email||u.uid):`code ${esc(String(u.vid||'').slice(0,8))}`)}</small></div></div></td>
+      <td><span class="pill ${u.kind==='member'?'':'muted'}">${u.kind==='member'?'Member':'Guest'}</span></td>
+      <td>${u.contentTitle?`<b>${esc(u.contentTitle)}</b><small>${u.playing?'<span class="badge-live">Playing</span>':'paused'} · ${esc(u.mediaType==='song'?'Song':'Radio')}</small>`:'<span class="faint">Not playing</span>'}</td>
+      <td>${fmtDuration(Math.round(u.listenedMs/1000))}<small class="faint"> of ${fmtDuration(Math.round(u.sessionMs/1000))}</small></td>
+      <td>${u.plays}<small class="faint"> plays</small></td>
+      <td>${u.searches}</td>
       <td>${u.page?`<span class="pill muted">${esc(u.page)}</span>`:'<span class="faint">—</span>'}</td>
-      <td>${u.onlineNow?'<span class="badge-live">Online</span>':`<span class="badge-off">${u.status==='logged-out'?'Signed out':`Seen ${ago(u.lastSeenAt)}`}</span>`}</td>
-    </tr>`).join(''):'<tr><td colspan="7"><p class="empty-note">Nobody is listening right now. Open the website on your phone to see live activity here.</p></td></tr>';
-  const feed=(d.feed||[]).length?(d.feed||[]).slice(0,14).map(f=>`<div class="feed-row"><span class="feed-type ${esc(f.type)}">${f.type==='search'?'🔍':f.type==='chat'?'💬':f.type==='play'?'▶':f.type==='view'?'▤':'•'}</span><div><b>${esc(f.name)}</b><small>${esc(f.text)}</small></div><span class="feed-time">${ago(f.at)}</span></div>`).join(''):'<p class="empty-note">Activity from searches, chats and plays appears here.</p>';
+      <td>${u.online?'<span class="badge-live">Online</span>':`<span class="badge-off">Seen ${ago(u.lastSeen)}</span>`}</td>
+    </tr>`).join('')
+    :'<tr><td colspan="8"><p class="empty-note">Nobody is listening right now. Open the website on your phone — once a visitor accepts the privacy notice, they appear here live.</p></td></tr>';
+  const feed=(d.feed||[]).length?(d.feed||[]).slice(0,16).map(f=>`<div class="feed-row"><span class="feed-type ${esc(f.type)}">${f.type==='search'?'🔍':f.type==='play_start'?'▶':f.type==='login'?'✓':f.type==='logout'?'⏻':'•'}</span><div><b>${esc(f.name||'Someone')}</b><small>${esc(f.text||f.type)}</small></div><span class="feed-time">${f.online?'<span class="badge-live">now</span>':ago(f.at)}</span></div>`).join('')
+    :'<p class="empty-note">Searches, plays and sign-ins appear here the moment they happen.</p>';
   const c=d.counts||{};
   host.innerHTML=`
     <div class="stats-grid live-stats">
-      <div class="stat"><div class="stat-top"><span>Online now</span>${icon('spark')}</div><strong>${c.online||0}</strong><small>${c.guests||0} guests browsing</small></div>
-      <div class="stat"><div class="stat-top"><span>Playing a song</span>${icon('music')}</div><strong>${c.playing||0}</strong><small>right this second</small></div>
-      <div class="stat"><div class="stat-top"><span>Accounts</span>${icon('disc')}</div><strong>${c.members||0}</strong><small>${c.loggedOut||0} signed out</small></div>
-      <div class="stat"><div class="stat-top"><span>Updated</span>${icon('settings')}</div><strong class="live-stamp">${new Date(d.updatedAt||Date.now()).toLocaleTimeString()}</strong><small>auto-refresh every 12 s</small></div>
+      <div class="stat"><div class="stat-top"><span>Online now</span>${icon('spark')}</div><strong>${c.online||0}</strong><small>listening tabs open</small></div>
+      <div class="stat"><div class="stat-top"><span>Members online</span>${icon('disc')}</div><strong>${c.membersOnline||0}</strong><small>signed-in listeners</small></div>
+      <div class="stat"><div class="stat-top"><span>Guests online</span>${icon('eye')}</div><strong>${c.guestsOnline||0}</strong><small>not signed in</small></div>
+      <div class="stat"><div class="stat-top"><span>Playing right now</span>${icon('music')}</div><strong>${c.playing||0}</strong><small>${c.playingSongs||0} songs · ${c.playingFm||0} FM</small></div>
+      <div class="stat"><div class="stat-top"><span>Sessions today</span>${icon('settings')}</div><strong>${c.sessionsToday||0}</strong><small>started since midnight</small></div>
+      <div class="stat"><div class="stat-top"><span>Updated</span>${icon('settings')}</div><strong class="live-stamp">${new Date(d.updatedAt||Date.now()).toLocaleTimeString()}</strong><small>auto-refresh every 8 s</small></div>
     </div>
-    <div class="design-panel live-board-panel"><div class="panel-top"><div><h2>What everyone is doing</h2><p>Current song, what is queued next, their last search, their last chat and the page they are on — refreshed from the server.</p></div><button type="button" class="button button-outline compact" id="live-refresh">Refresh now</button></div>
-      <div class="table-scroll"><table class="listener-table live-table"><thead><tr><th>LISTENER</th><th>NOW PLAYING</th><th>UP NEXT</th><th>LAST SEARCH</th><th>LAST CHAT</th><th>PAGE</th><th>STATUS</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="design-panel live-board-panel"><div class="panel-top"><div><h2>What everyone is doing</h2><p>Who is here, what is playing, how long they have listened and the page they are on — straight from the server.</p></div><button type="button" class="button button-outline compact" id="live-refresh">Refresh now</button></div>
+      <div class="table-scroll"><table class="listener-table live-table"><thead><tr><th>LISTENER</th><th>TYPE</th><th>NOW PLAYING</th><th>LISTENED</th><th>PLAYS</th><th>SEARCHES</th><th>PAGE</th><th>STATUS</th></tr></thead><tbody>${rows}</tbody></table></div>
     </div>
-    <div class="design-panel"><div class="panel-top"><div><h2>Live activity</h2><p>Searches, chats, plays and page views as they happen across the website.</p></div><span class="panel-icon">◉</span></div><div class="feed-list">${feed}</div></div>`;
+    <div class="design-panel"><div class="panel-top"><div><h2>Live activity</h2><p>Searches, plays, sign-ins and page views as they happen across the website.</p></div><span class="panel-icon">◉</span></div><div class="feed-list">${feed}</div></div>`;
   bindImages(host);
 }
 function startLiveBoard(){
   clearInterval(liveTimer);
   paintLiveBoard();
-  liveTimer=setInterval(()=>{if(!document.hidden&&!document.getElementById('listeners-view')?.hidden)paintLiveBoard()},12000);
+  liveTimer=setInterval(()=>{if(!document.hidden&&!document.getElementById('listeners-view')?.hidden)paintLiveBoard()},8000);
 }
 
 
@@ -1570,3 +1696,16 @@ document.addEventListener('click',e=>{
 async function refreshBadges(){
   try{const d=await api('/api/admin/help');const b=$('#help-badge');if(b)b.textContent=d.open?String(d.open):''}catch{}
 }
+
+/* Enter inside a listener filter box applies the filters, the way every
+   other search field in the Studio behaves. */
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter')return;
+  const target=e.target;
+  if(!target||!target.closest)return;
+  if(!target.closest('#listener-history'))return;
+  if(target.id!=='lf-q'&&target.id!=='lf-session')return;
+  e.preventDefault();
+  readListenerFilters();
+  renderListeners();
+});

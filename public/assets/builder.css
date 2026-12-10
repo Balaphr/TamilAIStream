@@ -154,3 +154,25 @@ textarea{font-family:inherit}
   .team-row .visibility,.team-row .pill{grid-column:2}
 }
 .live-board-panel .table-scroll table{min-width:900px}
+
+/* ============================================================
+   Listener dashboard filters, guest rows and activity history
+   ============================================================ */
+.filter-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin:14px 0;padding:14px 16px;border:1px solid rgba(255,255,255,.07);border-radius:14px;background:#171219}
+.filter-bar label{display:flex;flex-direction:column;gap:5px;min-width:130px;flex:0 0 auto}
+.filter-bar label.grow{flex:1 1 200px}
+.filter-bar label span{font-size:9px;letter-spacing:1.1px;text-transform:uppercase;font-weight:800;color:#8d8290}
+.filter-bar input,.filter-bar select{height:38px;padding:0 10px;border-radius:9px;font-size:12.5px;background:#151218;border:1px solid rgba(255,255,255,.14)}
+.filter-actions{display:flex;gap:8px;margin-left:auto}
+.filter-actions .button{white-space:nowrap}
+.guest-chip{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;flex:none;background:#241a24;border:1px solid rgba(255,255,255,.1);font:700 11px Outfit,sans-serif;color:#ffb3a3}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;opacity:.7}
+#listener-history .stats-grid{margin-top:2px}
+#listener-history .design-panel{margin-bottom:16px}
+#listener-history .fine-print{margin-top:4px}
+@media(max-width:820px){
+  .filter-bar{gap:8px}
+  .filter-bar label{min-width:calc(50% - 4px);flex:1 1 calc(50% - 4px)}
+  .filter-actions{width:100%;margin-left:0}
+  .filter-actions .button{flex:1}
+}

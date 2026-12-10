@@ -256,6 +256,18 @@ function toggleFavorite(id){
 }
 function fmt(t){if(!Number.isFinite(t)||t<0)return '0:00';const m=Math.floor(t/60),s=Math.floor(t%60);return `${m}:${String(s).padStart(2,'0')}`}
 function current(){return site.items.find(x=>x.id===state.currentId)}
+/* Bridge for the consent-gated listener analytics in listeners.js. It only
+   forwards the id, title and type of whatever is already on screen - the
+   tracker itself decides whether anything is sent at all. */
+function notifyPlayback(type){
+ try{
+  const item=current();
+  document.dispatchEvent(new CustomEvent('tamilai-playback',{detail:{
+   type,id:(item&&item.id)||state.currentId||'',title:(item&&item.name)||'',
+   mediaType:(item&&item.mediaType)||'',artist:(item&&(item.artist||item.composer||item.singer))||''
+  }}));
+ }catch(e){}
+}
 /* Lock-screen / Android Auto progress needs a live position; it was only
    written on track change, so the bar never moved. Throttled to 1/s. */
 function syncPositionState(force=false){
@@ -525,8 +537,8 @@ function nextTrack(direction=1){
  else index=(index+direction+list.length)%list.length;
  playItem(list[index].id,true);
 }
-audio.addEventListener('playing',()=>{stopLoading();state.playing=true;state.startFailed=false;updatePlayerUI()});
-audio.addEventListener('pause',()=>{if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI()});
+audio.addEventListener('playing',()=>{notifyPlayback('playing');stopLoading();state.playing=true;state.startFailed=false;updatePlayerUI()});
+audio.addEventListener('pause',()=>{notifyPlayback('pause');if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI()});
 audio.addEventListener('waiting',()=>{if(state.currentId)startLoading(false)});
 audio.addEventListener('timeupdate',()=>{
  const yes=current()?.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;
@@ -546,7 +558,7 @@ audio.addEventListener('error',()=>{
       :code===4?`${name} isn't responding - the stream may be offline.`
       :`${name} couldn't be played. Try another one.`);
 });
-audio.addEventListener('ended',()=>{stopLoading();state.playing=false;if(state.repeat)playItem(state.currentId,true);else if(current()?.mediaType==='song'&&autoplayOn())nextTrack(1);else updatePlayerUI()});
+audio.addEventListener('ended',()=>{notifyPlayback('ended');stopLoading();state.playing=false;if(state.repeat)playItem(state.currentId,true);else if(current()?.mediaType==='song'&&autoplayOn())nextTrack(1);else updatePlayerUI()});
 $('#player-play').addEventListener('click',togglePlay);
 $('#hero-play').addEventListener('click',()=>{const first=site.items.filter(x=>x.featured).sort((a,b)=>(a.featuredRank??100)-(b.featuredRank??100))[0]||site.items[0];if(first)playItem(first.id);else toast('No stations have been published yet.')});
 $('#previous').addEventListener('click',()=>nextTrack(-1));$('#next').addEventListener('click',()=>nextTrack(1));
@@ -909,6 +921,10 @@ async function activateAdminPlan(planId){
 async function signOut(){
   try{await fetch('/api/user/logout',{method:'POST',headers:{'X-CSRF-Token':userCsrf},cache:'no-store'})}catch{}
   userCsrf='';guestGateLocked=false;listenedSeconds=0;
+  /* The Auth session has to end too. Without this the account chip, the plan
+     gates and the listener analytics all kept reporting the previous member
+     after the visitor had already pressed Sign out. */
+  try{if(window.Auth&&typeof Auth.clearAll==='function')await Auth.clearAll()}catch{}
   if($('#plans-dialog').open)$('#plans-dialog').close();
   await fetchSite();toast('Signed out. You are back on the 30-second preview.');
 }
