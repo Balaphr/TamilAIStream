@@ -11,6 +11,66 @@ const access={role:'guest',loggedIn:false,admin:false,plan:'free',planTitle:'Fre
 let plans=[],userCsrf='',guestGateLocked=false,listenedSeconds=0,adSeconds=0,adRunning=false,adTimerId=null,nagTimerId=null,nagHideId=null,fsOpen=false,fsSeeking=false,authMode='login';
 const audio=$('#audio'); let hls=null, hlsPromise=null, playGeneration=0, loadingTimer=null, loadingUiTimer=null, loadingPending=false, toastTimer=null, activeStreamUrl='', resumePosition=0, resumeId='', interrupted=false;let lastPosSync=0,itemNameMap=null,userPaused=false,pendingAdBreak=false,pendingGate=false,adEndsAt=0,adResumeOnEnd=false;
 const fallback='/assets/fallback-cover.jpg';
+/* ---------- guest listening limit (server-authoritative) ----------
+   Popup 1 at 30s cumulative listening, Cancel => +30s, popup 2 at 60s,
+   Cancel => +30s, popup 3 at 90s = mandatory login (cannot dismiss).
+   Stage/block state lives on the server keyed by the persistent guest id,
+   so refresh / tab close / revisit never resets the attempt count. */
+const GUEST_ACCESS_KEY='tamilai_guest_id';
+let guestServerState=null,guestReportedMs=0,guestGateBusy=false,guestLoginSynced=false,guestLastShownStage=0;
+function guestAccessId(){
+  let id='';try{id=localStorage.getItem(GUEST_ACCESS_KEY)||''}catch{}
+  if(!id){id='g_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,12);try{localStorage.setItem(GUEST_ACCESS_KEY,id)}catch{}}
+  return id;
+}
+function rotateGuestAccessId(){try{localStorage.removeItem(GUEST_ACCESS_KEY)}catch{}guestAccessId();guestServerState=null;guestReportedMs=0;guestLoginSynced=false}
+async function fetchGuestAccess(){
+  try{
+    const r=await fetch(`/api/guest/status?vid=${encodeURIComponent(guestAccessId())}`,{credentials:'same-origin'});
+    if(!r.ok)return null;
+    const d=await r.json();
+    if(d&&d.ok){guestServerState=d;listenedSeconds=Math.floor((d.playedMs||0)/1000)}
+    return guestServerState;
+  }catch{return guestServerState}
+}
+async function trackGuestAccess(action,deltaMs){
+  try{
+    const body={vid:guestAccessId(),action};
+    if(typeof deltaMs==='number')body.deltaMs=Math.round(deltaMs);
+    const r=await fetch('/api/guest/track',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok)return guestServerState;
+    const d=await r.json();
+    if(d&&d.ok){guestServerState=d;listenedSeconds=Math.floor((d.playedMs||0)/1000)}
+    return guestServerState;
+  }catch{return guestServerState}
+}
+function guestShowMandatory(){
+  guestGateLocked=true;userPaused=true;audio.pause();
+  if(window.UpgradePopup&&typeof UpgradePopup.showMandatoryLogin==='function')UpgradePopup.showMandatoryLogin();
+  else openLogin();
+}
+function guestShowPopup(){
+  if(guestGateBusy)return;guestGateBusy=true;
+  userPaused=true;audio.pause();
+  const done=()=>{guestGateBusy=false};
+  if(window.UpgradePopup&&typeof UpgradePopup.show==='function'){
+    UpgradePopup.show('login_required',()=>{
+      done();
+      if(access.loggedIn){trackGuestAccess('login');return}
+      trackGuestAccess('cancel').then(d=>{
+        if(d&&d.blocked&&!d.converted){guestShowMandatory();return}
+        // Continue as Guest: resume playback for the next 30s window.
+        if(audio.paused&&state.currentId&&!audio.ended){const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
+      });
+    });
+  }else{done();openLogin()}
+}
+async function guestGateReached(){
+  const d=await trackGuestAccess('popup');
+  if(d&&d.blocked&&!d.converted){guestLastShownStage=3;guestShowMandatory();return}
+  guestLastShownStage=d?Math.max(guestLastShownStage,d.stage||0):guestLastShownStage;
+  guestShowPopup();
+}
 const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
 /* Currency symbol shown next to every price. The published settings shipped
    with the UTF-8 rupee sign decoded as CP1252 ("â‚¹"), which is truthy and so
@@ -452,7 +512,7 @@ function usesHlsJs(item){
 async function playItem(id,force=false,opts={}){
  const item=site.items.find(x=>x.id===id)||(downloads.has(id)?{id,name:downloads.get(id).name,mediaType:'song',category:'Saved offline',format:'direct',coverUrl:downloads.get(id).cover}:null);
  if(!item)return;
- if(guestGateLocked&&!access.loggedIn){openLogin();toast('Your free preview has ended. Sign in to keep listening.');return}
+ if(guestGateLocked&&!access.loggedIn){guestShowMandatory();return}
  if(!force && id===state.currentId && !audio.paused){userPaused=true;audio.pause();return}
  const generation=++playGeneration;
  // Remember where this song was so a reload (network recovery, restart)
@@ -511,7 +571,7 @@ async function playItem(id,force=false,opts={}){
 function togglePlay(){
   const item=current();
   if(!item){openFs();return}
-  if(guestGateLocked&&!access.loggedIn){openLogin();toast('Your free preview has ended. Sign in to keep listening.');return}
+  if(guestGateLocked&&!access.loggedIn){guestShowMandatory();return}
   if(!audio.paused&&!audio.ended){userPaused=true;audio.pause();return}
   if(!audio.ended&&(audio.currentSrc||audio.src)){
     userPaused=false;const playing=audio.play();
@@ -765,6 +825,8 @@ async function submitAuth(event){
     const data=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(data.error||'Could not sign in.');
     userCsrf=data.csrf||'';guestGateLocked=false;listenedSeconds=0;
+    /* Successful login removes the guest restriction (server-side too). */
+    trackGuestAccess('login');guestLoginSynced=true;
     $('#login-dialog').close();$('#auth-password').value='';
     await fetchSite();
     toast(authMode==='register'?'Account created. Welcome to TamilAI!':'Signed in. Enjoy unlimited listening.');
@@ -921,6 +983,9 @@ async function activateAdminPlan(planId){
 async function signOut(){
   try{await fetch('/api/user/logout',{method:'POST',headers:{'X-CSRF-Token':userCsrf},cache:'no-store'})}catch{}
   userCsrf='';guestGateLocked=false;listenedSeconds=0;
+  /* Logout starts a brand-new guest session: rotate the guest-access id so
+     the previous account's converted record can never carry over. */
+  rotateGuestAccessId();
   /* The Auth session has to end too. Without this the account chip, the plan
      gates and the listener analytics all kept reporting the previous member
      after the visitor had already pressed Sign out. */
@@ -990,18 +1055,35 @@ function endAdBreak(resume){
   }
   playItem(state.currentId,true,{resume:true});
 }
-/* ---------- listening clock: preview limit + ad breaks ---------- */
+/* ---------- listening clock: guest limit (server) + ad breaks ---------- */
 setInterval(()=>{
   if(audio.paused||audio.ended||adRunning)return;
   const s=site.settings||{};
-  if(access.previewSeconds>0&&!access.loggedIn){
+  if(!access.loggedIn){
+    // Cumulative guest listening, reported to the server every 5s. The
+    // server owns the stage: popup at 30s, again at 60s, mandatory at 90s.
     listenedSeconds++;
-    if(listenedSeconds>=access.previewSeconds){
-      guestGateLocked=true;userPaused=true;audio.pause();
-      // Navigating while the tab is in the background kills playback with no
-      // explanation; hand over to the sign-in step when they come back.
-      if(document.hidden)pendingGate=true;
-      else{openLogin();toast('That was your 30-second preview. Sign in to keep the music going.')}
+    guestReportedMs+=1000;
+    if(guestReportedMs>=5000){
+      const pending=guestReportedMs;guestReportedMs=0;
+      trackGuestAccess('progress',pending).then(d=>{
+        if(!d||access.loggedIn)return;
+        if(d.blocked&&!d.converted){guestShowMandatory();return}
+        const stage=d.stage||0;
+        if(stage>guestLastShownStage&&!guestGateBusy){
+          // Navigating while backgrounded kills playback with no explanation;
+          // hand over to the sign-in step when they come back.
+          if(document.hidden){pendingGate=true;guestGateLocked=true}
+          else guestGateReached();
+        }
+      });
+    }
+    // Local mirror at each 30s boundary (covers slow networks): the server
+    // record is re-checked by guestGateReached() before any popup shows.
+    const localStage=Math.floor(listenedSeconds/30);
+    if(localStage>guestLastShownStage&&listenedSeconds%30===0&&!guestGateBusy){
+      if(document.hidden){pendingGate=true;guestGateLocked=true}
+      else guestGateReached();
     }
   }
   if(access.ads){
@@ -1591,7 +1673,7 @@ document.addEventListener('visibilitychange',()=>{
     // Content refresh is not urgent: give the audio a moment to settle and
     // never kick off DOM work for a tab that is being hidden again.
     if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();setTimeout(()=>{if(!document.hidden)refreshContent()},900)}
-    if(pendingGate){pendingGate=false;openLogin();toast('That was your 30-second preview. Sign in to keep the music going.');return}
+    if(pendingGate){pendingGate=false;guestGateReached();return}
     if(pendingAdBreak){pendingAdBreak=false;showAdBreak()}
     else if(adRunning&&adEndsAt&&Date.now()>=adEndsAt)endAdBreak(adResumeOnEnd);
     if(loadingPending&&!userPaused)startLoading(false);
@@ -2435,6 +2517,19 @@ async function boot(){
  try{await hydrateDownloads()}catch{}
  await fetchSite();
   restoreNowPlaying();
+  /* Guest limit restore: ask the server who this guest is. A guest who
+     already reached the mandatory stage (previous visit/tab/refresh) gets
+     the login requirement immediately; a signed-in user clears the record. */
+  if(access.loggedIn||access.admin){
+    if(!guestLoginSynced){guestLoginSynced=true;trackGuestAccess('login')}
+  }else{
+    fetchGuestAccess().then(d=>{
+      if(d&&d.ok){
+        guestLastShownStage=d.stage||0;
+        if(d.blocked&&!d.converted){guestGateLocked=true;guestShowMandatory()}
+      }
+    });
+  }
   warmStreamOrigin();
   watchStreamOrigins();
   warmHls();

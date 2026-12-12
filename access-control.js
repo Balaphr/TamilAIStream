@@ -157,6 +157,21 @@ window.AccessControl = (function () {
         });
     }
 
+    /* Logout must start a brand-new guest: rotate the persistent guest id so
+       the previous account's converted record never carries over. Watched on
+       storage/focus events + the guest tick (member -> guest transition). */
+    var _wasLoggedIn = null;
+    function watchGuestIdentityTransition() {
+        var nowLoggedIn = isLoggedIn() && !isGuest();
+        if (_wasLoggedIn === true && !nowLoggedIn) {
+            try { lsRemove(GUEST_ID_KEY); } catch (e) {}
+            _guestLoginSynced = false;
+            _guestServer = null;
+            guestId(); // mint fresh id immediately
+        }
+        _wasLoggedIn = nowLoggedIn;
+    }
+
     function isGuestBlocked() {
         return !!( _guestServer && _guestServer.blocked && !_guestServer.converted );
     }
@@ -322,6 +337,7 @@ window.AccessControl = (function () {
         });
 
         _guestTimer = setInterval(function () {
+            watchGuestIdentityTransition();
             // Logged in meanwhile? Stop counting and clear the guest record.
             if (!isGuestContext()) {
                 stopGuestTimer();
@@ -643,6 +659,11 @@ window.AccessControl = (function () {
 
     // ─── Initialize ───
     function init() {
+        _wasLoggedIn = isLoggedIn() && !isGuest();
+        try {
+            window.addEventListener('storage', watchGuestIdentityTransition);
+            window.addEventListener('focus', watchGuestIdentityTransition);
+        } catch (e) { /* ignore */ }
         // Auto-start trial for newly logged-in users who don't have one
         if (isLoggedIn() && !isGuest()) {
             if (!getTrialExpiry()) {

@@ -5,7 +5,7 @@ import { readdirSync, copyFileSync, existsSync, mkdirSync, statSync, writeFileSy
 const vanillaFiles = [
   'ultra-perf.js',
   'ads-display.js',
-  'auth.js', 'user-data-sync.js', 'data-store.js', 'firebase-init.js', 'firebase-config.js',
+  'auth.js', 'access-control.js', 'upgrade-popup.js', 'user-data-sync.js', 'data-store.js', 'firebase-init.js', 'firebase-config.js',
   'r2-config.js', 'r2-upload.js', 'r2-content-sync.js', 'publish-manager.js', 'admin-editor.js',
   'equalizer.js', 'eq-ui.js',
   'playlist-manager.js', 'search-engine.js', 'search-ui.js',
@@ -70,7 +70,7 @@ function copyVanillaScripts() {
       const vanillaJS = [
         'ultra-perf.js',
         'ads-display.js',
-        'auth.js',
+        'auth.js', 'access-control.js', 'upgrade-popup.js',
         'user-data-sync.js',
         'data-store.js', 'firebase-init.js', 'firebase-config.js',
         'r2-config.js', 'r2-upload.js', 'r2-content-sync.js', 'publish-manager.js', 'admin-editor.js',
@@ -175,7 +175,8 @@ export default defineConfig({
       'premium-landing.js', 'script.js', 'yt-music.js', 'global-player.js',
       'premium-effects.js', 'player-engine.js', 'r2-content-sync.js',
       'pwa.js', 'ai-music-assistant.js', 'listening-history.js', 'ai-home.js',
-      'builder.js', 'admin.js', 'admin-pages.js', 'login.js', 'profile.js', 'dashboard.js'
+      'builder.js', 'admin.js', 'admin-pages.js', 'login.js', 'profile.js', 'dashboard.js',
+      'access-control.js', 'upgrade-popup.js'
     ]
   }
 })
