@@ -14,6 +14,7 @@ window.UpgradePopup = (function () {
     var _visible = false;
     var _dismissCallback = null;
     var _currentReason = null;
+    var _signingIn = false; // Sign In clicked: hide silently, never fire dismiss
 
     // ─── Styling injection (once) ───
     var _stylesInjected = false;
@@ -339,7 +340,11 @@ window.UpgradePopup = (function () {
         if (mainBtn) {
             mainBtn.addEventListener('click', function () {
                 if (isLogin) {
-                    // Redirect to login
+                    // Go straight to the login page — hide silently first so
+                    // no dismiss/cancel callback can resume playback or
+                    // re-trigger the popup while navigation is in flight.
+                    _signingIn = true;
+                    hide();
                     var redirect = window.location.pathname.split('/').pop() || 'index.html';
                     window.location.href = 'login.html?redirect=' + encodeURIComponent(redirect);
                 } else {
@@ -397,7 +402,12 @@ window.UpgradePopup = (function () {
         }, 350);
         _overlay = null;
 
-        if (_dismissCallback) {
+        if (_signingIn) {
+            // User chose Sign In: suppress the dismiss callback entirely
+            // (no cancel/resume race) and reset for the next popup.
+            _signingIn = false;
+            _dismissCallback = null;
+        } else if (_dismissCallback) {
             var cb = _dismissCallback;
             _dismissCallback = null;
             cb();

@@ -17,7 +17,7 @@ const fallback='/assets/fallback-cover.jpg';
    Stage/block state lives on the server keyed by the persistent guest id,
    so refresh / tab close / revisit never resets the attempt count. */
 const GUEST_ACCESS_KEY='tamilai_guest_id';
-let guestServerState=null,guestReportedMs=0,guestGateBusy=false,guestLoginSynced=false,guestLastShownStage=0;
+let guestServerState=null,guestReportedMs=0,guestGateBusy=false,guestLoginSynced=false,guestLastShownStage=0,gatePausedItemId=null;
 function guestAccessId(){
   let id='';try{id=localStorage.getItem(GUEST_ACCESS_KEY)||''}catch{}
   if(!id){id='g_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,12);try{localStorage.setItem(GUEST_ACCESS_KEY,id)}catch{}}
@@ -45,22 +45,27 @@ async function trackGuestAccess(action,deltaMs){
   }catch{return guestServerState}
 }
 function guestShowMandatory(){
-  guestGateLocked=true;userPaused=true;audio.pause();
+  guestGateLocked=true;userPaused=true;
+  if(state.currentId&&!audio.paused&&!audio.ended)gatePausedItemId=state.currentId;
+  audio.pause();
   if(window.UpgradePopup&&typeof UpgradePopup.showMandatoryLogin==='function')UpgradePopup.showMandatoryLogin();
   else openLogin();
 }
 function guestShowPopup(){
   if(guestGateBusy)return;guestGateBusy=true;
-  userPaused=true;audio.pause();
+  userPaused=true;
+  if(state.currentId&&!audio.paused&&!audio.ended)gatePausedItemId=state.currentId;
+  audio.pause();
   const done=()=>{guestGateBusy=false};
   if(window.UpgradePopup&&typeof UpgradePopup.show==='function'){
     UpgradePopup.show('login_required',()=>{
       done();
-      if(access.loggedIn){trackGuestAccess('login');return}
+      if(access.loggedIn){trackGuestAccess('login');guestResumeAfterLogin();return}
       trackGuestAccess('cancel').then(d=>{
         if(d&&d.blocked&&!d.converted){guestShowMandatory();return}
-        // Continue as Guest: resume playback for the next 30s window.
-        if(audio.paused&&state.currentId&&!audio.ended){const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
+        // Continue as Guest: resume the same song at the same position.
+        gatePausedItemId=null;
+        if(audio.paused&&state.currentId&&!audio.ended){userPaused=false;const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
       });
     });
   }else{done();openLogin()}
@@ -70,6 +75,15 @@ async function guestGateReached(){
   if(d&&d.blocked&&!d.converted){guestLastShownStage=3;guestShowMandatory();return}
   guestLastShownStage=d?Math.max(guestLastShownStage,d.stage||0):guestLastShownStage;
   guestShowPopup();
+}
+/* After a successful login the gate-paused song continues from the exact
+   position it was paused at (the element was never unloaded) — it does not
+   restart and does not stay stuck paused. */
+function guestResumeAfterLogin(){
+  guestGateLocked=false;
+  if(!gatePausedItemId||gatePausedItemId!==state.currentId){gatePausedItemId=null;return}
+  gatePausedItemId=null;userPaused=false;
+  if(audio.paused&&!audio.ended){const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
 }
 const ADMIN_PLAN_KEY='tamilai-admin-selected-plan';
 /* Currency symbol shown next to every price. The published settings shipped
@@ -825,8 +839,9 @@ async function submitAuth(event){
     const data=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(data.error||'Could not sign in.');
     userCsrf=data.csrf||'';guestGateLocked=false;listenedSeconds=0;
-    /* Successful login removes the guest restriction (server-side too). */
-    trackGuestAccess('login');guestLoginSynced=true;
+    /* Successful login removes the guest restriction (server-side too) and
+       continues the gate-paused song from where it stopped. */
+    trackGuestAccess('login');guestLoginSynced=true;guestResumeAfterLogin();
     $('#login-dialog').close();$('#auth-password').value='';
     await fetchSite();
     toast(authMode==='register'?'Account created. Welcome to TamilAI!':'Signed in. Enjoy unlimited listening.');
@@ -2522,6 +2537,7 @@ async function boot(){
      the login requirement immediately; a signed-in user clears the record. */
   if(access.loggedIn||access.admin){
     if(!guestLoginSynced){guestLoginSynced=true;trackGuestAccess('login')}
+    guestResumeAfterLogin();
   }else{
     fetchGuestAccess().then(d=>{
       if(d&&d.ok){
@@ -2550,6 +2566,13 @@ function refreshAdminUnlock(){
   return true;
 }
 window.addEventListener('focus',refreshAdminUnlock);
+/* Returning from the login page via bfcache/back: clear the gate-busy latch
+   (Sign In intentionally suppresses the dismiss callback) and re-sync with
+   the server so a completed login continues playback instead of re-popping. */
+window.addEventListener('pageshow',()=>{
+  guestGateBusy=false;
+  if(access.loggedIn||access.admin){guestResumeAfterLogin()}
+});
 window.addEventListener('storage',e=>{if(e.key==='adminSession'||e.key==='tamilAIStream_user')refreshAdminUnlock()});
 /* The service worker is what actually makes a second visit instant: it keeps a
    client-side copy of the covers and of the code, so thumbnails no longer wait
