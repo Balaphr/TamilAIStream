@@ -1,0 +1,32 @@
+# Render Blueprint — TamilAI Autosync backend (Node service, zero dependencies)
+# Deploy: render.com → New → Blueprint → connect Balaphr/TamilAIStream repo.
+# Set the two sync:false vars in the dashboard before first deploy:
+#   ADMIN_TOKEN      strong random token, 24+ chars (keep it secret)
+#   PUBLIC_BASE_URL  https://<your-service>.onrender.com  (after first deploy)
+services:
+  - type: web
+    name: tamilai-autosync
+    runtime: node
+    plan: free
+    rootDir: tamilai-autosync
+    # No npm dependencies — nothing to install.
+    buildCommand: "true"
+    startCommand: "node src/index.js --autostart"
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SOURCE_MODE
+        value: demo
+      - key: STORAGE_MODE
+        value: folder
+      - key: FIRST_RUN_WINDOW_DAYS
+        value: "30"
+      - key: SYNC_INTERVAL_MINUTES
+        value: "360"
+      - key: AUTO_PUBLISH
+        value: "false"
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
