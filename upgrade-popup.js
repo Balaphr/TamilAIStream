@@ -320,7 +320,7 @@ window.UpgradePopup = (function () {
         var guestBtn = _overlay.querySelector('#acPopupGuestBtn');
         var learnBtn = _overlay.querySelector('#acPopupLearnBtn');
 
-        if (closeBtn) closeBtn.addEventListener('click', hide);
+        if (closeBtn) closeBtn.addEventListener('click', function () { if (!_mandatory) hide(); });
 
         if (mainBtn) {
             mainBtn.addEventListener('click', function () {
@@ -337,7 +337,7 @@ window.UpgradePopup = (function () {
         }
 
         if (guestBtn) {
-            guestBtn.addEventListener('click', hide);
+            guestBtn.addEventListener('click', function () { if (!_mandatory) hide(); });
         }
 
         if (learnBtn) {
@@ -350,8 +350,9 @@ window.UpgradePopup = (function () {
         // Close on overlay click (outside popup)
         _overlay.addEventListener('click', function (e) {
             if (e.target === _overlay) {
-                // Only allow close for login popups (guest can dismiss)
-                if (isLogin) {
+                // Only allow close for login popups (guest can dismiss) —
+                // never while the mandatory login block is active.
+                if (isLogin && !_mandatory) {
                     hide();
                 }
             }
@@ -362,7 +363,7 @@ window.UpgradePopup = (function () {
     }
 
     function _handleEsc(e) {
-        if (e.key === 'Escape' && _visible) {
+        if (e.key === 'Escape' && _visible && !_mandatory) {
             hide();
         }
     }
@@ -371,6 +372,7 @@ window.UpgradePopup = (function () {
     function hide() {
         if (!_visible || !_overlay) return;
         _visible = false;
+        _mandatory = false;
         _currentReason = null;
         document.removeEventListener('keydown', _handleEsc);
 
@@ -457,6 +459,31 @@ window.UpgradePopup = (function () {
         show('login_required', onDismiss);
     }
 
+    /* ─── Mandatory Login (guest limit reached) ───
+       Identical design to the login popup, but NOT dismissible: no Close
+       button, no "Continue as Guest", overlay click and Escape are ignored.
+       Used when the server-side guest record reaches the final stage. */
+    var _mandatory = false;
+    function showMandatoryLogin() {
+        if (_visible && _overlay) {
+            // Already showing (possibly dismissible): convert in place.
+            _mandatory = true;
+            var c1 = _overlay.querySelector('#acPopupClose');
+            if (c1) c1.style.display = 'none';
+            var g1 = _overlay.querySelector('#acPopupGuestBtn');
+            if (g1) g1.style.display = 'none';
+            return;
+        }
+        if (_visible) return;
+        _mandatory = true;
+        show('login_required', null);
+        if (!_overlay) { _mandatory = false; return; }
+        var closeBtn = _overlay.querySelector('#acPopupClose');
+        if (closeBtn) closeBtn.style.display = 'none';
+        var guestBtn = _overlay.querySelector('#acPopupGuestBtn');
+        if (guestBtn) guestBtn.style.display = 'none';
+    }
+
     // ─── Show Trial Expired Popup (shortcut) ───
     function showTrialExpiredPopup(onDismiss) {
         show('trial_expired', onDismiss);
@@ -473,6 +500,7 @@ window.UpgradePopup = (function () {
         hide: hide,
         showUpgradeFlow: showUpgradeFlow,
         showLoginPopup: showLoginPopup,
+        showMandatoryLogin: showMandatoryLogin,
         showTrialExpiredPopup: showTrialExpiredPopup,
         showUpgradePopup: showUpgradePopup,
         isVisible: function () { return _visible; },

@@ -10,6 +10,11 @@ import {
   handleListenersDashboardGet,
   handleListenersSummaryGet,
 } from './listeners-handler.js';
+import {
+  handleGuestStatusGet,
+  handleGuestTrackPost,
+  isGuestBlocked,
+} from './guest-access.js';
 
 // ============================================================================
 // ADMIN SECURITY — HMAC-signed tokens, two-step verification, audit logging
@@ -3102,6 +3107,14 @@ export default {
         return handleListenersDashboardGet(env, url);
       }
 
+      // Guest listening limit — server-authoritative stage/block state
+      if (url.pathname === '/api/guest/status' && request.method === 'GET') {
+        return handleGuestStatusGet(request, env, url);
+      }
+      if (url.pathname === '/api/guest/track' && request.method === 'POST') {
+        return handleGuestTrackPost(request, env);
+      }
+
       if (request.method === 'OPTIONS') {
         return new Response(null, { status: 204, headers: corsHeaders() });
       }
@@ -3662,6 +3675,20 @@ async function handleMediaGet(url, request, env) {
 
     const dot = key.lastIndexOf('.');
     const ext = dot > -1 ? key.slice(dot + 1).toLowerCase() : '';
+
+    // Guest listening limit (server-enforced): blocked guests cannot stream
+    // audio at all. Members (X-User-Id present) are never blocked; images and
+    // manifests are unaffected. Identity: X-Guest-Id header or ?vid= param.
+    const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'oga', 'aac', 'm4a', 'flac', 'opus', 'webm', 'm3u8', 'ts'];
+    if (AUDIO_EXTS.includes(ext)) {
+      const memberId = request.headers.get('x-user-id');
+      if (!memberId) {
+        const guestVid = request.headers.get('x-guest-id') || url.searchParams.get('vid') || '';
+        if (guestVid && await isGuestBlocked(env, guestVid)) {
+          return json({ error: 'login_required', blocked: true, message: 'Please sign in to continue listening.' }, 403);
+        }
+      }
+    }
 
     // The first request for a track is either unconditional or "bytes=0-"
     // (the whole object). Both are answered by ONE R2 read: the size and the
