@@ -474,9 +474,9 @@ window.AccessControl = (function () {
         _popupEl.className = 'ac-popup-overlay';
         _popupEl.innerHTML =
             '<div class="ac-popup">' +
-                '<div class="ac-popup-icon">' +
-                    (isLogin ? '<i class="fas fa-user-lock"></i>' : '<i class="fas fa-crown"></i>') +
-                '</div>' +
+                (isLogin
+                    ? '<div class="ac-popup-logo"><img src="/assets/logo.svg" alt="TamilAI.stream" width="64" height="64"></div>'
+                    : '<div class="ac-popup-icon"><i class="fas fa-crown"></i></div>') +
                 '<h3 class="ac-popup-title">' + title + '</h3>' +
                 '<p class="ac-popup-message">' + message + '</p>' +
                 '<div class="ac-popup-buttons">' +

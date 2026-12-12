@@ -43,14 +43,14 @@ window.UpgradePopup = (function () {
     pointer-events: auto;
 }
 .ac-popup {
-    background: linear-gradient(145deg, rgba(20, 27, 45, 0.98), rgba(15, 20, 35, 0.98));
+    background: linear-gradient(145deg, rgba(27, 22, 31, 0.98), rgba(16, 13, 20, 0.98));
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 24px;
     padding: 40px 32px 32px;
     max-width: 420px;
     width: calc(100% - 40px);
     text-align: center;
-    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6), 0 0 40px rgba(52, 211, 153, 0.08);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6), 0 0 40px rgba(255, 121, 95, 0.10);
     transform: translateY(30px) scale(0.95);
     transition: transform 0.35s cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -68,8 +68,20 @@ window.UpgradePopup = (function () {
     font-size: 32px;
     color: #fff;
 }
+/* Website theme: the site logo sits on top instead of a colored circle. */
+.ac-popup-logo {
+    display: flex;
+    justify-content: center;
+    margin: 0 auto 16px;
+}
+.ac-popup-logo img {
+    width: 64px;
+    height: 64px;
+    display: block;
+    filter: drop-shadow(0 6px 18px rgba(255, 117, 95, 0.35));
+}
 .ac-popup-icon.login-icon {
-    background: linear-gradient(135deg, #34d399, #059669);
+    background: linear-gradient(135deg, #ff795f, #f05ba2);
 }
 .ac-popup-icon.upgrade-icon {
     background: linear-gradient(135deg, #f59e0b, #d97706);
@@ -90,8 +102,8 @@ window.UpgradePopup = (function () {
     margin: 0 0 24px;
 }
 .ac-popup-trial-info {
-    background: rgba(52, 211, 153, 0.1);
-    border: 1px solid rgba(52, 211, 153, 0.2);
+    background: rgba(255, 121, 95, 0.1);
+    border: 1px solid rgba(255, 121, 95, 0.2);
     border-radius: 12px;
     padding: 14px 18px;
     margin-bottom: 20px;
@@ -102,7 +114,7 @@ window.UpgradePopup = (function () {
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    color: #34d399;
+    color: #ff795f;
     margin-bottom: 6px;
 }
 .ac-popup-trial-info .trial-detail {
@@ -125,7 +137,7 @@ window.UpgradePopup = (function () {
     color: rgba(255, 255, 255, 0.7);
 }
 .ac-popup-features .feature-item i {
-    color: #34d399;
+    color: #ff795f;
     font-size: 12px;
     flex-shrink: 0;
 }
@@ -152,12 +164,12 @@ window.UpgradePopup = (function () {
     transform: scale(0.97);
 }
 .ac-popup-btn-primary {
-    background: linear-gradient(135deg, #34d399, #059669);
+    background: linear-gradient(135deg, #ff795f, #f05ba2);
     color: #fff;
-    box-shadow: 0 4px 20px rgba(52, 211, 153, 0.3);
+    box-shadow: 0 4px 20px rgba(255, 121, 95, 0.3);
 }
 .ac-popup-btn-primary:hover {
-    box-shadow: 0 6px 28px rgba(52, 211, 153, 0.45);
+    box-shadow: 0 6px 28px rgba(255, 121, 95, 0.45);
 }
 .ac-popup-btn-premium {
     background: linear-gradient(135deg, #f59e0b, #d97706);
@@ -303,7 +315,9 @@ window.UpgradePopup = (function () {
         _overlay.innerHTML =
             '<div class="ac-popup" style="position:relative;">' +
                 '<button class="ac-popup-close" id="acPopupClose" aria-label="Close"><i class="fas fa-times"></i></button>' +
-                '<div class="ac-popup-icon ' + iconClass + '"><i class="fas ' + iconFA + '"></i></div>' +
+                (isLogin
+                    ? '<div class="ac-popup-logo"><img src="/assets/logo.svg" alt="TamilAI.stream" width="64" height="64"></div>'
+                    : '<div class="ac-popup-icon ' + iconClass + '"><i class="fas ' + iconFA + '"></i></div>') +
                 '<h3 class="ac-popup-title">' + title + '</h3>' +
                 '<p class="ac-popup-message">' + message + '</p>' +
                 trialInfoHTML +
