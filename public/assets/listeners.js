@@ -144,12 +144,21 @@ var lastIdentity = null;
   function identityKey(idn) { return idn.kind + '|' + (idn.uid || ''); }
 
   function visitorId() {
-    var value = lsGet(K_VISITOR);
+    /* Guest identity is per browser session (sessionStorage), NOT a shared
+       localStorage value: when a visitor signs out, the next guest in this
+       tab must get a brand-new code and never inherit the previous
+       identity's activity. A fresh tab/device naturally gets its own. */
+    var value = ssGet(K_VISITOR);
     if (!value) {
-      value = 'g_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-      lsSet(K_VISITOR, value);
+      value = 'g_' + uuid().replace(/-/g, '').slice(0, 20);
+      ssSet(K_VISITOR, value);
     }
     return value;
+  }
+
+  function rotateGuestIdentity() {
+    try { sessionStorage.removeItem(K_VISITOR); } catch (e) {}
+    try { sessionStorage.removeItem(K_SESSION); } catch (e) {}
   }
 
   function sessionId() {
@@ -340,11 +349,33 @@ var lastIdentity = null;
     var idn = identity();
     var key = identityKey(idn);
     if (lastIdentityKey && key !== lastIdentityKey) {
-      /* A sign-out has to be reported as the account that left. By the time
-         the heartbeat notices, identity() already answers "guest", so without
-         the previous identity the Studio could never say which member left. */
-      if (idn.kind === 'member') push('login', {});
-      else push('logout', {}, lastIdentity && lastIdentity.kind === 'member' ? lastIdentity : null);
+      /* Identity changed in this tab (sign-in or sign-out). Report it on the
+         OLD session, flush that queue immediately, then rotate to a fresh
+         session id (and a fresh guest code after sign-out) so the next
+         identity starts with a clean, isolated session — activity can never
+         carry over or be credited to the wrong account. */
+      var prevIdn = lastIdentity;
+      if (idn.kind === 'member') {
+        push('login', {}, prevIdn && prevIdn.kind === 'member' ? prevIdn : idn);
+      } else if (prevIdn && prevIdn.kind === 'member') {
+        push('logout', {}, prevIdn);
+      }
+      flush(false);
+      if (idn.kind === 'member') {
+        // New account in this tab: fresh session for the new identity.
+        try { sessionStorage.removeItem(K_SESSION); } catch (e) {}
+      } else {
+        // Signed out: brand-new guest session + guest code.
+        rotateGuestIdentity();
+      }
+      /* The login event was queued under the previous sid; re-stamp identity
+         for subsequent events and open the new session explicitly. */
+      lastIdentity = idn;
+      lastIdentityKey = key;
+      push('session_start', {
+        referrer: String(document.referrer || '').slice(0, 300),
+        device: deviceKind()
+      });
     }
     lastIdentity = idn;
     lastIdentityKey = key;

@@ -26,6 +26,21 @@ const AnalyticsTracker = (() => {
         return 'web';
     }
 
+    /* Strict isolation: the event uid is resolved FRESH from the validated
+       Auth session on every event — never cached across sign-in/sign-out.
+       A guest therefore always sends uid:null, and a member's events can
+       never carry over to the next visitor in the same browser. */
+    function _resolveUserId() {
+        try {
+            if (window.Auth && typeof Auth.isAuthenticated === 'function' && Auth.isAuthenticated()
+                && !(typeof Auth.isGuest === 'function' && Auth.isGuest())) {
+                const user = Auth.currentUser();
+                if (user && user.email) return String(user.uid || user.email);
+            }
+        } catch (e) {}
+        return null;
+    }
+
     function _initSession() {
         let sid = sessionStorage.getItem('tamilai_session');
         if (!sid) {
@@ -33,10 +48,21 @@ const AnalyticsTracker = (() => {
             sessionStorage.setItem('tamilai_session', sid);
         }
         _sessionId = sid;
-        try {
-            const uid = localStorage.getItem('tamilai_user_id');
-            if (uid) _userId = uid;
-        } catch (e) {}
+        _userId = _resolveUserId();
+    }
+
+    function _rotateSessionIfIdentityChanged() {
+        const uid = _resolveUserId();
+        if (uid !== _userId) {
+            _userId = uid;
+            try { sessionStorage.removeItem('tamilai_session'); } catch (e) {}
+            _sessionId = 's_' + Date.now() + '_' + Math.random().toString(36).substr(2, 8);
+            try { sessionStorage.setItem('tamilai_session', _sessionId); } catch (e) {}
+            /* Drop anything queued under the previous identity so it can
+               never be flushed with the new identity attached. */
+            _events.length = 0;
+        }
+        return _userId;
     }
 
     function _buildPayload(eventType, data) {
@@ -44,7 +70,7 @@ const AnalyticsTracker = (() => {
             event: eventType,
             ts: Date.now(),
             sid: _sessionId,
-            uid: _userId,
+            uid: _rotateSessionIfIdentityChanged(),
             device: _getDevice(),
             platform: _getPlatform(),
             page: window.location.pathname,
@@ -88,7 +114,16 @@ const AnalyticsTracker = (() => {
         track('session_start', { referrer: document.referrer });
     }
 
-    function setUserId(uid) { _userId = uid; }
+    function setUserId(uid) {
+        /* Legacy hook (Builder login). Rotate to a fresh session and drop any
+           queued events so nothing from the previous identity can be sent
+           under this uid. Auth-based resolution still wins per event. */
+        _userId = uid ? String(uid) : null;
+        _events.length = 0;
+        try { sessionStorage.removeItem('tamilai_session'); } catch (e) {}
+        _sessionId = 's_' + Date.now() + '_' + Math.random().toString(36).substr(2, 8);
+        try { sessionStorage.setItem('tamilai_session', _sessionId); } catch (e) {}
+    }
 
     function track(eventType, data = {}) {
         _enqueue(_buildPayload(eventType, data));

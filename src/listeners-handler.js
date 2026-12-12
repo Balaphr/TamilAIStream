@@ -84,6 +84,51 @@ const dayKey = (ts) => new Date(ts).toISOString().slice(0, 10);
 const identityOf = (ev) => (ev.kind === 'member' && ev.uid ? ev.uid : null);
 const guestOf = (ev) => (ev.kind === 'member' ? null : ev.vid);
 
+/* ------------------------------------------------- session ownership -----
+   Strict isolation: every session id is bound to exactly ONE owner for the
+   life of that session row — either a member uid or a guest vid, never both.
+   The first event seen for a sid fixes the binding. Any later event on the
+   same sid that claims a different identity (stale queue after logout, a
+   second account in the same tab, a forged/mixed batch) is re-attributed to
+   the bound owner, so activity can NEVER be credited to the wrong account.
+   A genuine sign-in/sign-out arrives on a NEW sid from the client (it
+   rotates on identity change), so rebinding is never needed here. */
+function bindSessionIdentity(state, ev) {
+  const existing = state.sessions[ev.sid];
+  if (!existing) {
+    // First sight of this session: lock in its owner.
+    if (ev.kind === 'member') {
+      ev.vid = ev.vid || '';
+    } else if (!ev.vid) {
+      // Guests must always carry a vid. Derive a stable one from the sid so
+      // a vid-less guest still gets their own isolated row — never a shared
+      // or admin row.
+      ev.vid = 'g_' + ev.sid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 24);
+    }
+    return ev;
+  }
+  if (existing.kind === 'member') {
+    // Session belongs to a member: everything on it stays that member's,
+    // even if a stale guest event arrives on the same sid.
+    ev.kind = 'member';
+    ev.uid = existing.uid;
+    ev.name = ev.name || existing.name || '';
+    ev.email = ev.email || existing.email || '';
+    ev.avatar = ev.avatar || existing.avatar || '';
+    ev.vid = existing.vid || ev.vid || '';
+  } else {
+    // Session belongs to a guest: it can never become a member mid-flight.
+    // Strip any claimed member identity from the event.
+    ev.kind = 'guest';
+    ev.uid = null;
+    ev.name = '';
+    ev.email = '';
+    ev.avatar = '';
+    ev.vid = existing.vid || ev.vid || ('g_' + ev.sid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 24));
+  }
+  return ev;
+}
+
 /* ---------------------------------------------------------------- state --- */
 
 function emptyState() {
@@ -377,6 +422,9 @@ function ensureSession(state, ev, live) {
       bucket.guests[guestId] = true;
     }
   }
+  /* Session ownership is immutable: kind/uid/vid were fixed when the session
+     row was created (bindSessionIdentity guarantees ev already matches them).
+     Never rewrite them from a later event on the same sid. */
   if (ev.ts > session.lastSeen) session.lastSeen = ev.ts;
   if (ev.page) session.page = ev.page;
   if (ev.name && !session.name) session.name = ev.name;
@@ -461,8 +509,12 @@ async function handleListenersEventPost(request, env) {
     let duplicates = 0;
 
     for (const raw of incoming) {
-      const ev = normaliseEvent(raw, now);
+      let ev = normaliseEvent(raw, now);
       if (!ev) continue;
+      /* Enforce session ownership BEFORE anything is credited: a guest
+         session can never write to a member row (or the reverse), no matter
+         what identity the client put on this event. */
+      ev = bindSessionIdentity(state, ev);
       if (state.eventIds[ev.eid]) { duplicates++; continue; }
       state.eventIds[ev.eid] = now;
       accepted++;

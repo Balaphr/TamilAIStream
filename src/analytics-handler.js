@@ -28,7 +28,27 @@ function buildEmptyAgg() {
     };
 }
 
+/* Session ownership (strict isolation): the first event for a sid fixes
+   whether that session is a guest (uid null) or a specific member uid.
+   Later events on the same sid claiming a different uid are stripped to the
+   bound owner, so a guest's plays can never be attributed to Admin/a member
+   (or vice versa) — even from a stale queued batch after sign-out. */
+function bindAnalyticsSession(agg, ev) {
+    if (!ev || !ev.sid) return ev;
+    const bound = agg.perf && agg.perf.sessions && agg.perf.sessions[ev.sid]
+        ? agg.perf.sessions[ev.sid] : null;
+    if (!bound) {
+        if (!agg.perf) agg.perf = {};
+        if (!agg.perf.sessions) agg.perf.sessions = {};
+        agg.perf.sessions[ev.sid] = { uid: ev.uid || null, start: ev.ts || Date.now(), platform: ev.platform || 'web', device: ev.device || 'desktop', browser: ev.browser || 'Other', duration: 0 };
+        return ev;
+    }
+    ev.uid = bound.uid || null;
+    return ev;
+}
+
 function updateAgg(agg, ev) {
+    ev = bindAnalyticsSession(agg, ev);
     agg.totalEvents++;
     if (ev.sid) setAdd(agg.uniqueSessions, ev.sid);
     if (ev.uid) setAdd(agg.uniqueUsers, ev.uid);
@@ -130,22 +150,27 @@ function updateAgg(agg, ev) {
         if (agg.perf.memory.length > 200) agg.perf.memory = agg.perf.memory.slice(-200);
     }
 
-    // Session tracking with duration
+    // Session tracking with duration (uid binding preserved — see
+    // bindAnalyticsSession; never let lifecycle writes erase ownership)
     if (ev.event === 'session_end' && ev.sid) {
         const sessKey = ev.sid;
+        const prev = agg.perf.sessions[sessKey] || {};
         agg.perf.sessions[sessKey] = {
+            uid: prev.uid !== undefined ? prev.uid : (ev.uid || null),
+            start: prev.start || ev.ts,
             duration: ev.duration || 0,
-            platform: ev.platform || 'web',
-            device: ev.device || 'desktop',
-            browser: ev.browser || 'Other',
+            platform: ev.platform || prev.platform || 'web',
+            device: ev.device || prev.device || 'desktop',
+            browser: ev.browser || prev.browser || 'Other',
             end: ev.ts
         };
     }
     if (ev.event === 'session_start' && ev.sid) {
         if (!agg.perf.sessions[ev.sid]) {
-            agg.perf.sessions[ev.sid] = { start: ev.ts, platform: ev.platform || 'web', device: ev.device || 'desktop', browser: ev.browser || 'Other', duration: 0 };
+            agg.perf.sessions[ev.sid] = { uid: ev.uid || null, start: ev.ts, platform: ev.platform || 'web', device: ev.device || 'desktop', browser: ev.browser || 'Other', duration: 0 };
         } else {
             agg.perf.sessions[ev.sid].start = ev.ts;
+            if (agg.perf.sessions[ev.sid].uid === undefined) agg.perf.sessions[ev.sid].uid = ev.uid || null;
         }
     }
 
@@ -282,12 +307,16 @@ function ensureAgg(agg) {
 
 async function mergeEvents(env, events) {
     const now = Date.now(); const cutoff = now - 7 * 86400000;
+    let agg = ensureAgg(await readJSON(env, ANALYTICS_AGG_KEY));
+    /* Bind every event to its session owner BEFORE it enters the raw log or
+       aggregates, so stored history can never show a guest play under a
+       member (or vice versa). */
+    for (const ev of events) bindAnalyticsSession(agg, ev);
     let raw = await readJSON(env, ANALYTICS_R2_KEY) || [];
     raw = raw.filter(e => e.ts > cutoff);
     raw = raw.concat(events);
     if (raw.length > 50000) raw = raw.slice(raw.length - 50000);
     await writeJSON(env, ANALYTICS_R2_KEY, raw);
-    let agg = ensureAgg(await readJSON(env, ANALYTICS_AGG_KEY));
     for (const ev of events) updateAgg(agg, ev);
     await writeJSON(env, ANALYTICS_AGG_KEY, agg);
     let rt = ensureObj(await readJSON(env, REALTIME_KEY));
