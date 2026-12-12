@@ -537,8 +537,8 @@ function nextTrack(direction=1){
  else index=(index+direction+list.length)%list.length;
  playItem(list[index].id,true);
 }
-audio.addEventListener('playing',()=>{notifyPlayback('playing');stopLoading();state.playing=true;state.startFailed=false;updatePlayerUI()});
-audio.addEventListener('pause',()=>{notifyPlayback('pause');if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI()});
+audio.addEventListener('playing',()=>{notifyPlayback('playing');stopLoading();state.playing=true;state.startFailed=false;updatePlayerUI();saveNowPlaying()});
+audio.addEventListener('pause',()=>{notifyPlayback('pause');if(!loadingPending)interrupted=false;state.playing=false;updatePlayerUI();saveNowPlaying()});
 audio.addEventListener('waiting',()=>{if(state.currentId)startLoading(false)});
 audio.addEventListener('timeupdate',()=>{
  const yes=current()?.mediaType==='song'&&Number.isFinite(audio.duration)&&audio.duration>0;
@@ -1510,6 +1510,10 @@ audio.addEventListener('error',()=>{if(state.currentId&&audio.currentSrc&&state.
    continues on the exact second it stopped - no tap needed on reconnect. */
 function resumePlayback(){
   if(!state.currentId)return;
+  /* Manual pause always wins: every automatic recovery path (visibility
+     return, screen unlock, network reconnect, stream repair) funnels
+     through here, and none of them may override an explicit user pause. */
+  if(userPaused)return;
   const item=current();if(!item)return;
   reconnectAttempts=0;clearTimeout(reconnectTimer);pendingReconnect=false;userPaused=false;
   if(!audio.ended&&audio.currentTime>0)resumePosition=audio.currentTime;
@@ -1524,8 +1528,10 @@ function resumePlayback(){
 }
 window.addEventListener('online',()=>{
   if(!state.currentId)return;
-  // Resume only when the player was actually interrupted. A song the listener
-  // paused on purpose stays paused when the connection comes back.
+  // Resume only when the player was actually interrupted AND the listener
+  // did not manually pause in the meantime. A song paused on purpose stays
+  // paused when the connection comes back — manual pause always wins.
+  if(userPaused)return;
   if(!(loadingPending||interrupted))return;
   interrupted=false;
   resumePlayback();
@@ -1545,7 +1551,9 @@ function saveNowPlaying(){
     // A resume that has not seeked yet still reports 0: keep the position the
     // player is about to jump back to instead of overwriting it with 0.
     if(pos===0&&resumeId===state.currentId&&resumePosition>0)pos=Math.round(resumePosition);
-    memory.set('tamilai-nowplaying',{id:state.currentId,pos});
+    // Persist the manual-pause flag too: a pause the listener asked for must
+    // survive refresh/restart/tab-discard and NEVER auto-resume afterwards.
+    memory.set('tamilai-nowplaying',{id:state.currentId,pos,userPaused:!!userPaused,playing:!!state.playing&&!audio.paused});
   }catch{}
 }
 function restoreNowPlaying(){
@@ -1553,6 +1561,11 @@ function restoreNowPlaying(){
     const np=memory.get('tamilai-nowplaying',null);
     if(!np||!np.id||!site.items.some(x=>x.id===np.id))return;
     state.currentId=np.id;resumeId=np.id;resumePosition=Math.max(0,Number(np.pos)||0);
+    /* Manual pause has absolute priority: if the listener had paused before
+       leaving/refreshing, restore exactly that paused state (same song,
+       same position) and never auto-resume. Only an explicit Play press
+       (togglePlay, which clears userPaused) may start playback again. */
+    if(np.userPaused){userPaused=true}
     updatePlayerUI();
   }catch{}
 }
@@ -1573,7 +1586,8 @@ document.addEventListener('visibilitychange',()=>{
     document.documentElement.classList.remove('page-hidden');
     updatePlayerUI();
     // Repair the stream first — that is what the listener came back for.
-    if(pendingReconnect){pendingReconnect=false;resumePlayback()}
+    // (resumePlayback itself refuses to run while manually paused.)
+    if(pendingReconnect&&!userPaused){pendingReconnect=false;resumePlayback()}
     // Content refresh is not urgent: give the audio a moment to settle and
     // never kick off DOM work for a tab that is being hidden again.
     if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();setTimeout(()=>{if(!document.hidden)refreshContent()},900)}

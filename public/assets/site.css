@@ -105,6 +105,19 @@
 .player-play{position:relative}
 .player.playing .player-play{box-shadow:0 0 0 4px rgba(255,121,95,.14)}
 .player.playing .player-play:after{content:'';position:absolute;inset:-4px;border-radius:50%;border:1px solid rgba(255,121,95,.5);animation:pulseRing 2.2s ease-out infinite;pointer-events:none}
+/* Bottom Play button: slightly larger + a gentle shake every 2s while paused
+   to invite the tap. Transform-only (never blocks clicks/a11y), stops the
+   instant playback starts (.player.playing), freezes with .page-hidden and
+   is disabled under prefers-reduced-motion (global rule). */
+.player-play{width:40px;height:40px}
+.player-play svg{width:20px;height:20px}
+.fs-play{width:64px;height:64px}
+.fs-play svg{width:28px;height:28px}
+@keyframes playNudge{0%,100%{transform:translateX(0)}10%{transform:translateX(-1.5px)}20%{transform:translateX(1.5px)}30%{transform:translateX(-1px)}40%{transform:translateX(1px)}50%{transform:translateX(0)}}
+.player:not(.playing) .player-play:not(:disabled){animation:playNudge 2s ease-in-out infinite}
+.player.playing .player-play{animation:none}
+.fs-player:not(.is-playing) .fs-play:not(:disabled){animation:playNudge 2s ease-in-out infinite}
+.fs-player.is-playing .fs-play{animation:none}
 .toast{transform:translate(-50%,18px) scale(.97)}
 .toast.visible{transform:translate(-50%,0) scale(1)}
 

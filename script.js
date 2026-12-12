@@ -493,6 +493,9 @@ function persistPlaybackState() {
             currentSongIndex,
             isStreamPlaying,
             streamConnecting,
+            // Manual pause must survive refresh/restart: never auto-resume
+            // a song/FM stream the user paused on purpose.
+            userPaused: !!userPaused,
             playbackVolume,
             playbackRepeat,
             playbackShuffle,
@@ -524,7 +527,10 @@ function restorePlaybackState() {
             audioPlayer.volume = playbackVolume;
         }
         const progress = typeof saved.progress === 'number' ? saved.progress : 0;
-        const wasPlaying = !!saved.isStreamPlaying;
+        // Manual pause persisted before refresh/restart has absolute priority:
+        // restore paused at the exact position, never auto-resume.
+        const wasUserPaused = saved.userPaused === true;
+        const wasPlaying = !!saved.isStreamPlaying && !wasUserPaused;
 
         if (currentPlaybackTrack && wasPlaying) {
             // ─── Access Control: check before restoring playback ───
@@ -1128,6 +1134,8 @@ function stopFMBufferMonitor() {
 }
 
 function _attemptFMReconnect() {
+    // Manual pause always wins: never reconnect-play a stream the user paused.
+    if (userPaused) { stopFMBufferMonitor(); return; }
     if (!currentStation || !isStreamPlaying || currentPlaybackMode !== 'station') return;
     if (_fmReconnectCount >= _FM_MAX_RECONNECT_ATTEMPTS) {
         console.error('[TamilAI FM] Max reconnect attempts reached, giving up.');
@@ -1144,6 +1152,8 @@ function _attemptFMReconnect() {
     const delay = Math.min(1000 * Math.pow(1.5, _fmReconnectCount - 1), 8000);
     console.log(`[TamilAI FM] Reconnect attempt ${_fmReconnectCount} in ${delay}ms`);
     setTimeout(() => {
+        // Re-check at fire time: the user may have paused during the delay.
+        if (userPaused || !isStreamPlaying) { stopFMBufferMonitor(); return; }
         if (!currentStation || currentPlaybackMode !== 'station') return;
         const url = getStationStreamUrl(currentStation);
         if (!url) return;
