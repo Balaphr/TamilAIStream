@@ -216,8 +216,63 @@ export function createServer(sync, scheduler, storage, library) {
       if (p === '/api/songs' && m === 'GET') {
         const songs = await library.listSongs();
         const releases = await library.getNewReleases();
+        const withStatus = songs.map(s => ({
+          ...s,
+          online: s.status === 'published' && s.enabled !== false,
+        }));
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, songs, newReleases: releases, count: songs.length }));
+        res.end(JSON.stringify({ ok: true, songs: withStatus, newReleases: releases, count: songs.length }));
+        return;
+      }
+
+      // POST /api/songs/publish-selected  { ids: [...] } — publish only these.
+      if (p === '/api/songs/publish-selected' && m === 'POST') {
+        let body = {};
+        try { body = JSON.parse((await readReqBody(req)).toString('utf8')); } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON body.' }));
+          return;
+        }
+        const ids = Array.isArray(body.ids) ? body.ids.filter(Boolean).map(String) : [];
+        if (!ids.length) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'ids[] is required.' }));
+          return;
+        }
+        if (ids.length > 200) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'At most 200 songs per request.' }));
+          return;
+        }
+        const published = [], failed = [];
+        for (const id of ids) {
+          try {
+            const entry = await library.publishSong(id);
+            published.push(entry.sourceId);
+          } catch (error) {
+            failed.push({ id, error: error.message });
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, published, failed }));
+        return;
+      }
+
+      // POST /api/songs/:id/publish | /unpublish
+      const songAction = p.match(/^\/api\/songs\/([^/]+)\/(publish|unpublish)$/);
+      if (songAction && m === 'POST') {
+        const songId = decodeURIComponent(songAction[1]);
+        const action = songAction[2];
+        try {
+          const entry = action === 'publish'
+            ? await library.publishSong(songId)
+            : await library.unpublishSong(songId);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, song: { ...entry, online: entry.status === 'published' && entry.enabled !== false } }));
+        } catch (error) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: error.message }));
+        }
         return;
       }
 

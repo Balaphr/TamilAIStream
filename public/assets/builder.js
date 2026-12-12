@@ -704,15 +704,16 @@ function applySession(session){
   pub.forEach(b=>{if(b)b.hidden=!can('publish')});
 }
 function setTab(tab){
-  const allowed=['overview','library','design','listeners','help','trash','settings','preferences','publish'];
+  const allowed=['overview','library','sync','design','listeners','help','trash','settings','preferences','publish'];
   if(!allowed.includes(tab))return;
   currentTab=tab;
   try{localStorage.setItem('tamilai-tab',tab)}catch{}
   $$('.tab-view').forEach(x=>x.hidden=x.id!==`${tab}-view`);
   $$('[data-tab]').forEach(x=>{if(x.closest('.studio-nav')||x.closest('.mobile-tabs'))x.classList.toggle('active',x.dataset.tab===tab)});
-  const titles={overview:'Overview',library:'Music library',design:'Website design',listeners:'Listeners',help:'Help inbox',trash:'Trash',settings:'Team & API',preferences:'Settings',publish:'Publish'};
+  const titles={overview:'Overview',library:'Music library',sync:'Songs Sync',design:'Website design',listeners:'Listeners',help:'Help inbox',trash:'Trash',settings:'Team & API',preferences:'Settings',publish:'Publish'};
   $('#header-tab').textContent=titles[tab]||'Studio';
   if(tab==='library')renderLibrary();
+  if(tab==='sync')renderSync();
   if(tab==='trash')renderTrash();
   if(tab==='design')renderDesign();
   if(tab==='overview')renderOverview();
@@ -722,6 +723,85 @@ function setTab(tab){
   if(tab==='preferences')renderStudioSettings();
   draftState();
   window.scrollTo({top:0,behavior:'smooth'});
+
+/* =========================================================================
+   Songs Sync (autosync backend — new releases, publish your way)
+   Talks to /api/admin/autosync/* which the Worker proxies server-side to
+   the autosync service. The autosync token never reaches the browser.
+   ========================================================================= */
+let syncRows=[];
+function syncSetBadge(online,pending){
+  const badge=$('#sync-badge');if(!badge)return;
+  badge.hidden=!pending;
+  badge.textContent=pending?String(pending):'';
+}
+async function renderSync(){
+  const host=$('#sync-content');if(!host)return;
+  host.innerHTML='<p class="empty-note">Checking autosync status…</p>';
+  let data;
+  try{
+    data=await api('/api/admin/autosync/songs');
+  }catch(e){
+    const offline=String(e.message||'').includes('offline')||String(e.message||'').includes('Autosync');
+    syncSetBadge(false,0);
+    host.innerHTML=`<div class="design-panel"><div class="panel-top"><div><h2>Autosync service</h2><p>Connects to the new-releases importer running beside this studio.</p></div><span class="badge-off">Offline</span></div>
+      <p class="empty-note">${esc(e.message||'Autosync service is offline.')}</p>
+      <p class="fine-print">Start it locally with <code>npm run automation</code>, then press Refresh. When it is online, every imported song appears here with its own Online/Offline status.</p></div>`;
+    return;
+  }
+  syncRows=Array.isArray(data.songs)?data.songs:[];
+  const pending=syncRows.filter(s=>!s.online).length;
+  syncSetBadge(true,pending);
+  const rows=syncRows.length?syncRows.map(s=>{
+    const online=!!s.online;
+    const cover=(s.thumbnail&&s.thumbnail.url)||'';
+    return `<tr>
+      <td><input type="checkbox" class="sync-pick" value="${esc(s.sourceId||s.id||'')}" ${online?'disabled':''} aria-label="Select ${esc(s.title||'')}"></td>
+      <td><div class="user-cell"><img src="${esc(cover)}" alt=""><div><b>${esc(s.title||'Untitled')}</b><small>${esc(s.movie||'')} · ${esc(s.artist||'')}</small></div></div></td>
+      <td>${esc(s.language||'')} · ${esc(s.genre||'')}</td>
+      <td>${online?'<span class="badge-live">Online</span>':'<span class="badge-off">Offline</span>'}</td>
+      <td><div class="row-actions">${online
+        ?`<button type="button" class="button button-outline" data-sync-unpublish="${esc(s.sourceId||s.id||'')}">Unpublish</button>`
+        :`<button type="button" class="button button-primary" data-sync-publish="${esc(s.sourceId||s.id||'')}">Publish</button>`}</div></td>
+    </tr>`;
+  }).join(''):'<tr><td colspan="5"><p class="empty-note">No synced songs yet. Run <code>npm run sync</code> on the autosync service, then Refresh.</p></td></tr>';
+  host.innerHTML=`
+    <div class="stats-grid">
+      <div class="stat"><div class="stat-top"><span>Autosync service</span>${icon('repeat')}</div><strong>${'<span class="badge-live">Online</span>'}</strong><small>importer is running</small></div>
+      <div class="stat"><div class="stat-top"><span>Synced songs</span>${icon('music')}</div><strong>${syncRows.length}</strong><small>from autosync</small></div>
+      <div class="stat"><div class="stat-top"><span>Online now</span>${icon('eye')}</div><strong>${syncRows.filter(s=>s.online).length}</strong><small>published &amp; visible</small></div>
+      <div class="stat"><div class="stat-top"><span>Waiting</span>${icon('upload')}</div><strong>${pending}</strong><small>drafts to publish</small></div>
+    </div>
+    <div class="design-panel"><div class="panel-top"><div><h2>New releases from autosync</h2><p>Tick songs, then publish only those. Nothing else in your library is touched.</p></div><button type="button" class="button button-primary" id="sync-publish-selected" ${pending?'':'disabled'}>Publish selected</button></div>
+      <div class="table-scroll"><table class="listener-table"><thead><tr><th></th><th>SONG</th><th>LANGUAGE · GENRE</th><th>STATUS</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    </div>
+    <p class="fine-print">Online means published and visible to listeners. Offline means still a draft in autosync — publish it here when you are ready, your way.</p>`;
+  bindImages(host);
+  host.querySelectorAll('[data-sync-publish]').forEach(btn=>btn.addEventListener('click',async()=>{
+    const id=btn.dataset.syncPublish;btn.disabled=true;
+    try{await api(`/api/admin/autosync/songs/${encodeURIComponent(id)}/publish`,{method:'POST'});notify('Published to New Releases.');}
+    catch(err){notify(err.message)}
+    finally{renderSync()}
+  }));
+  host.querySelectorAll('[data-sync-unpublish]').forEach(btn=>btn.addEventListener('click',async()=>{
+    const id=btn.dataset.syncUnpublish;btn.disabled=true;
+    try{await api(`/api/admin/autosync/songs/${encodeURIComponent(id)}/unpublish`,{method:'POST'});notify('Moved back to draft.');}
+    catch(err){notify(err.message)}
+    finally{renderSync()}
+  }));
+  const pubBtn=host.querySelector('#sync-publish-selected');
+  if(pubBtn)pubBtn.addEventListener('click',async()=>{
+    const ids=[...host.querySelectorAll('.sync-pick:checked')].map(x=>x.value).filter(Boolean);
+    if(!ids.length){notify('Tick at least one song first.');return}
+    pubBtn.disabled=true;
+    try{
+      const r=await api('/api/admin/autosync/songs/publish-selected',{method:'POST',body:{ids}});
+      notify(`Published ${r.published?.length||0} song(s)${r.failed?.length?` · ${r.failed.length} failed`:''}.`);
+    }catch(err){notify(err.message)}
+    finally{renderSync()}
+  });
+}
+
 }
 
 /* =========================================================================
@@ -932,6 +1012,7 @@ async function renderHelp(){
 }
 document.addEventListener('click',async e=>{
   const refresh=e.target.closest('#listeners-refresh');if(refresh){renderListeners();return}
+  const syncRefresh=e.target.closest('#sync-refresh');if(syncRefresh){renderSync();return}
   const applyFilter=e.target.closest('[data-listener-apply]');
   if(applyFilter){readListenerFilters();await renderListeners();notify('Filters applied.');return}
   const resetFilter=e.target.closest('[data-listener-reset]');
