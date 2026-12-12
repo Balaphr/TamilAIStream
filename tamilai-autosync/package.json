@@ -1,0 +1,17 @@
+{
+  "name": "tamilai-autosync",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TamilAI Stream Builder automation backend: scheduled import of new Tamil song releases into your existing app using its Own Storage integration.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "start": "node src/index.js",
+    "automation": "node src/index.js --autostart",
+    "sync": "node scripts/sync-once.js",
+    "test": "node test/smoke.js"
+  }
+}

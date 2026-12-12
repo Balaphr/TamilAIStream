@@ -174,7 +174,14 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8788',
         changeOrigin: true,
-      }
+      },
+      // TamilAI Autosync backend (runs on port 8787 via `npm run automation`).
+      // /backend/autosync/* is rewritten to /api/* on the autosync service.
+      '/backend/autosync': {
+        target: 'http://localhost:8787',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/backend\/autosync/, ''),
+      },
     }
   },
   optimizeDeps: {

@@ -8,7 +8,11 @@
     "preview": "vite preview",
     "start": "serve -s dist -l 3000",
     "deploy": "vite build && wrangler deploy",
-    "deploy:staging": "vite build && wrangler deploy --env staging"
+    "deploy:staging": "vite build && wrangler deploy --env staging",
+    "setup": "node tamilai-autosync/scripts/setup.js",
+    "automation": "node tamilai-autosync/src/index.js --autostart",
+    "sync": "node tamilai-autosync/scripts/sync-once.js",
+    "test": "node tamilai-autosync/test/smoke.js"
   },
   "devDependencies": {
     "vite": "^5.0.0"
