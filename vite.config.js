@@ -1,19 +1,6 @@
 import { defineConfig } from 'vite'
 import { resolve } from 'path'
-import { readdirSync, copyFileSync, existsSync, mkdirSync, statSync, writeFileSync, readFileSync } from 'fs'
-
-// Dev-only: autosync ADMIN_TOKEN for the Builder "Songs Sync" proxy below.
-// Read from tamilai-autosync/.env at dev-server startup; injected server-side
-// by the proxy, so the token never reaches the browser. Production is handled
-// by the Worker proxy in src/index.js (AUTOSYNC_TOKEN env secret instead).
-function autosyncDevToken() {
-  try {
-    const text = readFileSync(resolve('tamilai-autosync', '.env'), 'utf8')
-    const m = text.match(/^ADMIN_TOKEN=(.+)$/m)
-    return m ? m[1].trim() : ''
-  } catch { return '' }
-}
-const AUTOSYNC_DEV_TOKEN = autosyncDevToken()
+import { readdirSync, copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs'
 
 const vanillaFiles = [
   'ultra-perf.js',
@@ -184,30 +171,10 @@ export default defineConfig({
     open: true,
     hmr: { overlay: false },
     proxy: {
-      // Builder "Songs Sync" → autosync service (port 8787), token injected
-      // server-side in dev only. Must come before the generic '/api' rule.
-      // /api/admin/autosync/songs → /api/songs on autosync.
-      '/api/admin/autosync': {
-        target: 'http://localhost:8787',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api\/admin\/autosync/, '/api'),
-        configure: (proxy) => {
-          proxy.on('proxyReq', (proxyReq) => {
-            if (AUTOSYNC_DEV_TOKEN) proxyReq.setHeader('Authorization', 'Bearer ' + AUTOSYNC_DEV_TOKEN)
-          })
-        },
-      },
       '/api': {
         target: 'http://localhost:8788',
         changeOrigin: true,
-      },
-      // TamilAI Autosync backend (runs on port 8787 via `npm run automation`).
-      // /backend/autosync/* is rewritten to /api/* on the autosync service.
-      '/backend/autosync': {
-        target: 'http://localhost:8787',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/backend\/autosync/, ''),
-      },
+      }
     }
   },
   optimizeDeps: {

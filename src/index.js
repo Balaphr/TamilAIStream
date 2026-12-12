@@ -2957,46 +2957,6 @@ export default {
       if (url.pathname === '/api/help' && request.method === 'POST') {
         return handlePublicHelpSubmission(request, env);
       }
-
-      // ─── Autosync proxy (Songs Sync section in the Builder) ───
-      // Forwards server-side to the autosync Node service. The autosync
-      // ADMIN_TOKEN lives only in Worker env (AUTOSYNC_TOKEN) — never in the
-      // browser. Defaults to the local dev service on port 8787.
-      if (url.pathname.startsWith('/api/admin/autosync') &&
-          ['GET', 'POST'].includes(request.method)) {
-        const auth = await requireAdminAuth(request, env);
-        if (!auth.authorized) return json({ error: auth.error }, 401);
-        const autosyncBase = (typeof env.AUTOSYNC_URL === 'string' && env.AUTOSYNC_URL.trim())
-          ? env.AUTOSYNC_URL.trim().replace(/\/+$/, '')
-          : 'http://localhost:8787';
-        const autosyncToken = (typeof env.AUTOSYNC_TOKEN === 'string' && env.AUTOSYNC_TOKEN.trim())
-          ? env.AUTOSYNC_TOKEN.trim() : '';
-        const sub = url.pathname.slice('/api/admin/autosync'.length) || '/';
-        const target = autosyncBase + sub + url.search;
-        try {
-          const init = {
-            method: request.method,
-            headers: { 'Accept': 'application/json' },
-            redirect: 'manual',
-          };
-          if (autosyncToken) init.headers['Authorization'] = 'Bearer ' + autosyncToken;
-          if (request.method === 'POST') {
-            init.headers['Content-Type'] = 'application/json';
-            init.body = await request.text();
-          }
-          const upstream = await fetch(target, init);
-          const text = await upstream.text();
-          return new Response(text, {
-            status: upstream.status,
-            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-          });
-        } catch (error) {
-          return json({
-            ok: false, online: false,
-            error: 'Autosync service is offline (could not reach ' + autosyncBase + '). Start it with: npm run automation',
-          }, 502);
-        }
-      }
       if (/^\/api\/admin\/(payments|staff|team)(\/|$)/.test(url.pathname) ||
           (url.pathname === '/api/admin/password' && request.method === 'POST')) {
         const auth = await requireAdminAuth(request, env);
