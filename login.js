@@ -896,17 +896,6 @@ async function openBuilderFromLogin() {
     }
 }
 
-/**
- * Open Nexvora AI — ensures the admin account exists and navigates to /Nexvora.
- */
-async function openNexvoraFromLogin() {
-    // Nexvora AI access requires admin verification
-    showToast('Redirecting to admin login...', 'info');
-    setTimeout(() => {
-        window.location.href = 'admin-login.html';
-    }, 500);
-}
-
 // Demo Copy Button
 function setupDemoCopyButtons() {
     document.querySelectorAll('.demo-copy-btn, .admin-copy-btn').forEach(btn => {

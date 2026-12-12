@@ -20,9 +20,7 @@ const vanillaFiles = [
   'admin.js', 'admin-pages.js', 'admin-upload.js', 'admin-login.js',
   'login.js', 'profile.js', 'dashboard.js', 'site-config.js',
   'app-init.js', 'site-integration.js', 'pwa.js', 'pwa-splash.js', 'analytics.js', 'analytics-tracker.js',
-  'brand-config.js', 've-edit-mode.js',
-  'nexvora-model-manager.js', 'nexvora-api-config.js', 'nexvora-ai-service.js', 'nexvora.js',
-  'ai-tools-api.js', 'ai-tools-worker.js', 'ai-tools.js'
+  'brand-config.js', 've-edit-mode.js'
 ]
 
 function skipVanillaTransform() {
@@ -89,9 +87,7 @@ function copyVanillaScripts() {
         'admin.js', 'admin-pages.js', 'admin-upload.js', 'admin-login.js',
         'login.js', 'profile.js', 'dashboard.js', 'site-config.js',
         'app-init.js', 'site-integration.js', 'pwa.js', 'pwa-splash.js', 'analytics.js', 'analytics-tracker.js',
-        'brand-config.js', 've-edit-mode.js',
-        'nexvora-model-manager.js', 'nexvora-api-config.js', 'nexvora-ai-service.js', 'nexvora.js',
-        'ai-tools-api.js', 'ai-tools-worker.js', 'ai-tools.js'
+        'brand-config.js', 've-edit-mode.js'
       ]
 
       const vanillaCSS = [
@@ -104,8 +100,6 @@ function copyVanillaScripts() {
         'builder.css', 'builder-360.css', 'ai-webflow.css', 'admin.css', 'admin-upload.css', 'analytics.css',
         'login.css', 'particles.css',
         'profile.css', 'playlist.css', 'dashboard.css',
-        'nexvora.css',
-        'ai-tools.css',
         'logo-3d.css'
       ]
 
@@ -161,8 +155,7 @@ export default defineConfig({
         'admin-login': 'admin-login.html',
         'admin-upload': 'admin-upload.html',
         dashboard: 'dashboard.html',
-        particles: 'particles.html',
-        nexvora: 'nexvora.html'
+        particles: 'particles.html'
       }
     }
   },
@@ -182,9 +175,7 @@ export default defineConfig({
       'premium-landing.js', 'script.js', 'yt-music.js', 'global-player.js',
       'premium-effects.js', 'player-engine.js', 'r2-content-sync.js',
       'pwa.js', 'ai-music-assistant.js', 'listening-history.js', 'ai-home.js',
-      'builder.js', 'admin.js', 'admin-pages.js', 'login.js', 'profile.js', 'dashboard.js',
-      'nexvora-model-manager.js', 'nexvora-api-config.js', 'nexvora-ai-service.js', 'nexvora.js',
-      'ai-tools-api.js', 'ai-tools-worker.js', 'ai-tools.js'
+      'builder.js', 'admin.js', 'admin-pages.js', 'login.js', 'profile.js', 'dashboard.js'
     ]
   }
 })

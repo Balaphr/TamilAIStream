@@ -3,12 +3,6 @@
   handleAnalyticsRealtimeGet, handleAnalyticsRawGet, handleAnalyticsResetPost
 } from './analytics-handler.js';
 
-import {
-  handleAIToolsProcess,
-  handleAIToolsConfigSave,
-  handleAIToolsConfigGet,
-  handleAIToolsTest
-} from './ai-tools-handler.js';
 import attachedBuilderSeed from './builder-seed.js';
 import {
   handleListenersEventPost,
@@ -2635,7 +2629,6 @@ const REDIRECTS = {
   '/playlist': '/playlist.html',
   '/dashboard': '/dashboard.html',
   '/particles': '/particles.html',
-  '/Nexvora': '/nexvora.html',
 };
 
 let DEPLOY_TIME;
@@ -2962,24 +2955,6 @@ export default {
         const auth = await requireAdminAuth(request, env);
         if (!auth.authorized) return json({ error: auth.error }, 401);
         return json({ error: 'This account-management feature belongs to the attached Node backend and is not available in the Cloudflare Worker.' }, 501);
-      }
-
-      // ─── AI Tools API Endpoints ───
-      if (url.pathname === '/api/ai-tools/process' && request.method === 'POST') {
-        return handleAIToolsProcess(request, env);
-      }
-      if (url.pathname === '/api/ai-tools/config' && request.method === 'GET') {
-        return handleAIToolsConfigGet(request, env);
-      }
-      if (url.pathname === '/api/ai-tools/config' && request.method === 'POST') {
-        const auth = await requireAdminAuth(request, env);
-        if (!auth.authorized) return json({ error: auth.error }, 401);
-        return handleAIToolsConfigSave(request, env);
-      }
-      if (url.pathname === '/api/ai-tools/test' && request.method === 'POST') {
-        const auth = await requireAdminAuth(request, env);
-        if (!auth.authorized) return json({ error: auth.error }, 401);
-        return handleAIToolsTest(request, env);
       }
 
       // ─── User Data Sync Endpoints (require user token) ───
