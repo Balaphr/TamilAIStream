@@ -238,6 +238,11 @@ window.UpgradePopup = (function () {
     // ─── Show Popup ───
     function show(reason, onDismiss) {
         if (_visible) return;
+        // Never trap the user on the sign-in pages themselves: if they have
+        // already chosen "Sign In", let them actually sign in. The mandatory
+        // block re-appears on the next player page if still blocked.
+        var _pn = (window.location.pathname.split('/').pop() || '').toLowerCase();
+        if (_pn === 'login.html' || _pn === 'admin-login.html') return;
 
         _injectStyles();
         _visible = true;

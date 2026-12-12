@@ -188,7 +188,18 @@ window.AccessControl = (function () {
         } catch (e) { /* ignore */ }
     }
 
+    /* The sign-in pages themselves must NEVER show a guest popup — the user
+       is already trying to sign in; trapping them there makes login
+       impossible. The mandatory block re-appears on the next player page. */
+    function isSignInPage() {
+        try {
+            var p = (window.location.pathname.split('/').pop() || '').toLowerCase();
+            return p === 'login.html' || p === 'admin-login.html';
+        } catch (e) { return false; }
+    }
+
     function showMandatoryLoginPopup() {
+        if (isSignInPage()) return;
         stopGuestTimer();
         if (window.UpgradePopup && typeof UpgradePopup.showMandatoryLogin === 'function') {
             UpgradePopup.showMandatoryLogin();
@@ -428,6 +439,7 @@ window.AccessControl = (function () {
 
     // ─── Popup System ───
     function showAccessPopup(reason, onResolve) {
+        if (isSignInPage()) return;
         if (_popupShown) return;
         _popupShown = true;
 
@@ -458,6 +470,7 @@ window.AccessControl = (function () {
     var _popupEl = null;
 
     function _showBuiltinPopup(reason, onResolve) {
+        if (isSignInPage()) { if (onResolve) onResolve(); return; }
         _hideBuiltinPopup();
 
         var isLogin = reason === 'login_required' || reason === 'guest_limit';
@@ -676,7 +689,11 @@ window.AccessControl = (function () {
 
         // Guest: restore the authoritative stage from the server. If this
         // guest already reached the mandatory stage (previous visit/tab/
-        // device with the same guest id), show it immediately.
+        // device with the same guest id), show it immediately — except on
+        // the sign-in pages themselves, where the user must be allowed to
+        // complete login without a popup trapping them.
+        var _page = (window.location.pathname.split('/').pop() || '').toLowerCase();
+        if (_page === 'login.html' || _page === 'admin-login.html') return;
         fetchGuestStatus().then(function (data) {
             if (!data || !data.ok) return;
             if (data.blocked && !data.converted && isGuestContext()) {

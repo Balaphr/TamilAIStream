@@ -2583,12 +2583,16 @@ window.addEventListener('pageshow',()=>{
   try{pendingSignIn=sessionStorage.getItem('tamilai_guest_signin_pending')==='1';if(pendingSignIn)sessionStorage.removeItem('tamilai_guest_signin_pending')}catch{}
   if(access.loggedIn||access.admin){
     guestResumeAfterLogin();
-  }else if(pendingSignIn){
-    // Came back from the sign-in page without signing in: do NOT re-pop now.
-    // Re-seed the shown stage from the server and keep listening paused at
-    // the gate; the next popup comes at the next 30s boundary.
+  }else{
+    // Always re-sync with the server on restore (bfcache/back-button safe):
+    // blocked guests get the mandatory login again — exactly once, never in
+    // a loop; other guests just re-seed their shown stage so no popup can
+    // instant-refire (e.g. after returning from the sign-in page unsigned).
     fetchGuestAccess().then(d=>{
-      if(d){guestLastShownStage=d.stage||0;if(d.blocked&&!d.converted){guestGateLocked=true;guestShowMandatory()}}
+      if(d){
+        guestLastShownStage=d.stage||0;
+        if(d.blocked&&!d.converted){guestGateLocked=true;guestShowMandatory()}
+      }
     });
   }
 });
