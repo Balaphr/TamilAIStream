@@ -52,7 +52,9 @@ function guestShowMandatory(){
   else openLogin();
 }
 function guestShowPopup(){
-  if(guestGateBusy)return;guestGateBusy=true;
+  // guestGateBusy was latched synchronously by guestGateReached(); the popup
+  // dismiss callback clears it via done() below. Sign In suppresses the
+  // callback, and pageshow/boot clear the latch on return.
   userPaused=true;
   if(state.currentId&&!audio.paused&&!audio.ended)gatePausedItemId=state.currentId;
   audio.pause();
@@ -71,6 +73,9 @@ function guestShowPopup(){
   }else{done();openLogin()}
 }
 async function guestGateReached(){
+  /* In-flight latch: set SYNCHRONOUSLY so concurrent clock branches (server
+     progress reply + local mirror) can never double-fire the popup. */
+  if(guestGateBusy)return;guestGateBusy=true;
   const d=await trackGuestAccess('popup');
   if(d&&d.blocked&&!d.converted){guestLastShownStage=3;guestShowMandatory();return}
   guestLastShownStage=d?Math.max(guestLastShownStage,d.stage||0):guestLastShownStage;
@@ -1097,6 +1102,9 @@ setInterval(()=>{
     // record is re-checked by guestGateReached() before any popup shows.
     const localStage=Math.floor(listenedSeconds/30);
     if(localStage>guestLastShownStage&&listenedSeconds%30===0&&!guestGateBusy){
+      // Advance synchronously: while paused at this exact boundary the tick
+      // must never re-fire the gate on the next second.
+      guestLastShownStage=localStage;
       if(document.hidden){pendingGate=true;guestGateLocked=true}
       else guestGateReached();
     }
@@ -2571,7 +2579,18 @@ window.addEventListener('focus',refreshAdminUnlock);
    the server so a completed login continues playback instead of re-popping. */
 window.addEventListener('pageshow',()=>{
   guestGateBusy=false;
-  if(access.loggedIn||access.admin){guestResumeAfterLogin()}
+  let pendingSignIn=false;
+  try{pendingSignIn=sessionStorage.getItem('tamilai_guest_signin_pending')==='1';if(pendingSignIn)sessionStorage.removeItem('tamilai_guest_signin_pending')}catch{}
+  if(access.loggedIn||access.admin){
+    guestResumeAfterLogin();
+  }else if(pendingSignIn){
+    // Came back from the sign-in page without signing in: do NOT re-pop now.
+    // Re-seed the shown stage from the server and keep listening paused at
+    // the gate; the next popup comes at the next 30s boundary.
+    fetchGuestAccess().then(d=>{
+      if(d){guestLastShownStage=d.stage||0;if(d.blocked&&!d.converted){guestGateLocked=true;guestShowMandatory()}}
+    });
+  }
 });
 window.addEventListener('storage',e=>{if(e.key==='adminSession'||e.key==='tamilAIStream_user')refreshAdminUnlock()});
 /* The service worker is what actually makes a second visit instant: it keeps a

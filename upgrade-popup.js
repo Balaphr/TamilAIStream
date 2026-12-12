@@ -345,6 +345,10 @@ window.UpgradePopup = (function () {
                     // re-trigger the popup while navigation is in flight.
                     _signingIn = true;
                     hide();
+                    // Remember the intent across the navigation (bfcache /
+                    // back-button safe): site.js consumes this on return so
+                    // the popup never re-fires immediately after coming back.
+                    try { sessionStorage.setItem('tamilai_guest_signin_pending', '1'); } catch (e) {}
                     var redirect = window.location.pathname.split('/').pop() || 'index.html';
                     window.location.href = 'login.html?redirect=' + encodeURIComponent(redirect);
                 } else {
