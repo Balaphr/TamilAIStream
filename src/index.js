@@ -15,6 +15,16 @@ import {
   handleGuestTrackPost,
   isGuestBlocked,
 } from './guest-access.js';
+import {
+  securityGate,
+  classifyRequest,
+  verifyMediaToken,
+  handleMediaTokenPost,
+  handleSecurityDashboardGet,
+  handleSecurityBlockPost,
+  handleSecurityUnblockPost,
+  handleSecurityWhitelistPost,
+} from './security.js';
 
 // ============================================================================
 // ADMIN SECURITY — HMAC-signed tokens, two-step verification, audit logging
@@ -2750,9 +2760,34 @@ async function addCacheBusterAndBranding(body, contentType, pathname, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
+
+      // ─── Cybersecurity gate (runs before routing; fail-open on errors) ───
+      // Blocks blocklisted IPs, rate-limits/challenges abusive automation,
+      // and records suspicious activity for the Builder Security dashboard.
+      // Legitimate browsers/members/search bots are never impeded.
+      const gateResponse = await securityGate(request, env, url, ctx);
+      if (gateResponse) return gateResponse;
+
+      // ─── robots.txt: keep crawlers/AI tools out of private areas ───
+      if (url.pathname === '/robots.txt' && request.method === 'GET') {
+        return new Response([
+          'User-agent: *',
+          'Allow: /',
+          'Disallow: /api/',
+          'Disallow: /builder',
+          'Disallow: /builder.html',
+          'Disallow: /admin.html',
+          'Disallow: /admin-upload.html',
+          'Disallow: /admin-login.html',
+          'Disallow: /dashboard.html',
+          '',
+        ].join('\n'), {
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' },
+        });
+      }
 
       if (url.pathname === '/api/version' && request.method === 'GET') {
         return handleVersionGet(env);
@@ -3071,6 +3106,10 @@ export default {
       if (url.pathname === '/api/media/list' && request.method === 'GET') {
         return handleMediaList(url, env);
       }
+      // Short-lived signed media tokens (10 min) — must precede /api/media/*
+      if (url.pathname === '/api/media/token' && request.method === 'POST') {
+        return handleMediaTokenPost(request, env);
+      }
       if (url.pathname.startsWith('/api/media/')) {
         return handleMediaGet(url, request, env);
       }
@@ -3105,6 +3144,28 @@ export default {
         const auth = await requireAdminAuth(request, env);
         if (!auth.authorized) return json({ error: auth.error }, 401);
         return handleListenersDashboardGet(env, url);
+      }
+
+      // ─── Cybersecurity dashboard (admin only) ───
+      if (url.pathname === '/api/admin/security' && request.method === 'GET') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleSecurityDashboardGet(env, url);
+      }
+      if (url.pathname === '/api/admin/security/block' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleSecurityBlockPost(request, env);
+      }
+      if (url.pathname === '/api/admin/security/unblock' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleSecurityUnblockPost(request, env);
+      }
+      if (url.pathname === '/api/admin/security/whitelist' && request.method === 'POST') {
+        const auth = await requireAdminAuth(request, env);
+        if (!auth.authorized) return json({ error: auth.error }, 401);
+        return handleSecurityWhitelistPost(request, env);
       }
 
       // Guest listening limit — server-authoritative stage/block state
@@ -3682,10 +3743,21 @@ async function handleMediaGet(url, request, env) {
     const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'oga', 'aac', 'm4a', 'flac', 'opus', 'webm', 'm3u8', 'ts'];
     if (AUDIO_EXTS.includes(ext)) {
       const memberId = request.headers.get('x-user-id');
-      if (!memberId) {
+      const mediaToken = url.searchParams.get('t') || '';
+      // Signed-token exemption: a valid short-lived token always passes
+      // (issued via POST /api/media/token). Browsers/members never need one.
+      const hasValidToken = mediaToken && await verifyMediaToken(env, key, mediaToken);
+      if (!memberId && !hasValidToken) {
         const guestVid = request.headers.get('x-guest-id') || url.searchParams.get('vid') || '';
         if (guestVid && await isGuestBlocked(env, guestVid)) {
           return json({ error: 'login_required', blocked: true, message: 'Please sign in to continue listening.' }, 403);
+        }
+        // Flagged automation (scraper tools / self-declared AI crawlers /
+        // unknown bots) must present a signed token for audio — bulk
+        // scraping without one is refused here. Browsers are never flagged.
+        const cls = classifyRequest(request);
+        if (cls.botClass === 'scraper-tool' || cls.botClass === 'ai-crawler-claimed' || cls.botClass === 'unknown-automated') {
+          return json({ error: 'forbidden', message: 'Signed streaming token required.' }, 403);
         }
       }
     }
@@ -3733,10 +3805,13 @@ async function handleMediaGet(url, request, env) {
     const etag = meta.httpEtag || (meta.etag ? `"${meta.etag}"` : '');
     if (etag) headers.set('ETag', etag);
     if (isImage || isAudio) {
+      // Images stay publicly cacheable; audio is NEVER CDN-cached publicly
+      // so signed-token/block enforcement at this origin always applies.
+      // Browsers still cache audio privately for seek/replay.
       headers.set('Cache-Control', isImage
         ? 'public, max-age=86400, stale-while-revalidate=604800'
-        : 'public, max-age=3600, stale-while-revalidate=86400');
-      headers.set('CDN-Cache-Control', isImage ? 'public, max-age=86400' : 'public, max-age=3600');
+        : 'private, max-age=3600, stale-while-revalidate=86400');
+      headers.set('CDN-Cache-Control', isImage ? 'public, max-age=86400' : 'private, no-store');
     } else {
       // Anything else under /api/media/ (manifests, JSON side-cars) is mutable.
       headers.set('Cache-Control', 'no-cache, must-revalidate');

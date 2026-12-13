@@ -704,19 +704,20 @@ function applySession(session){
   pub.forEach(b=>{if(b)b.hidden=!can('publish')});
 }
 function setTab(tab){
-  const allowed=['overview','library','design','listeners','help','trash','settings','preferences','publish'];
+  const allowed=['overview','library','design','listeners','security','help','trash','settings','preferences','publish'];
   if(!allowed.includes(tab))return;
   currentTab=tab;
   try{localStorage.setItem('tamilai-tab',tab)}catch{}
   $$('.tab-view').forEach(x=>x.hidden=x.id!==`${tab}-view`);
   $$('[data-tab]').forEach(x=>{if(x.closest('.studio-nav')||x.closest('.mobile-tabs'))x.classList.toggle('active',x.dataset.tab===tab)});
-  const titles={overview:'Overview',library:'Music library',design:'Website design',listeners:'Listeners',help:'Help inbox',trash:'Trash',settings:'Team & API',preferences:'Settings',publish:'Publish'};
+  const titles={overview:'Overview',library:'Music library',design:'Website design',listeners:'Listeners',security:'Security',help:'Help inbox',trash:'Trash',settings:'Team & API',preferences:'Settings',publish:'Publish'};
   $('#header-tab').textContent=titles[tab]||'Studio';
   if(tab==='library')renderLibrary();
   if(tab==='trash')renderTrash();
   if(tab==='design')renderDesign();
   if(tab==='overview')renderOverview();
   if(tab==='listeners')renderListeners();
+  if(tab==='security')renderSecurity();
   if(tab==='help')renderHelp();
   if(tab==='settings')renderSettings();
   if(tab==='preferences')renderStudioSettings();
@@ -905,6 +906,102 @@ async function renderListeners(){
 }
 
 /* =========================================================================
+   Security centre (server-enforced bot/AI-crawler detection + controls)
+   ========================================================================= */
+const securityFilters={q:'',level:'',action:'',category:'',limit:100};
+function securityQueryString(){
+  const params=new URLSearchParams();
+  for(const [k,v] of Object.entries(securityFilters)){if(v===''||v===null||v===undefined)continue;params.set(k,String(v))}
+  return params.toString();
+}
+function readSecurityFilters(){
+  const host=$('#security-content');if(!host)return;
+  const read=id=>{const el=host.querySelector(`#${id}`);return el?el.value.trim():''};
+  securityFilters.q=read('sf-q');securityFilters.level=read('sf-level');securityFilters.action=read('sf-action');securityFilters.category=read('sf-category');
+}
+function securityLevelBadge(level){
+  if(level==='critical'||level==='high')return '<span class="badge-off">'+level+'</span>';
+  if(level==='medium')return '<span class="pill">Medium</span>';
+  return '<span class="pill muted">Low</span>';
+}
+function securityActionButtons(r){
+  return (r.blocked
+    ? `<button type="button" class="button button-outline" data-security-unblock="${esc(r.ip)}">Unblock</button>`
+    : `<button type="button" class="button button-outline" data-security-block="${esc(r.ip)}">Block</button>`)
+    + (r.whitelisted
+    ? `<button type="button" class="button button-outline" data-security-unwhitelist="${esc(r.ip)}">Unwhitelist</button>`
+    : `<button type="button" class="button button-outline" data-security-whitelist="${esc(r.ip)}">Whitelist</button>`);
+}
+function bindSecurityActions(host){
+  const bind=(sel,url,makeBody,msg)=>host.querySelectorAll(sel).forEach(btn=>btn.addEventListener('click',async()=>{
+    const ip=btn.dataset[Object.keys(btn.dataset)[0]];btn.disabled=true;
+    try{await api(url,{method:'POST',body:makeBody(ip)});notify(msg)}
+    catch(err){notify(err.message)}finally{renderSecurity()}
+  }));
+  bind('[data-security-block]','/api/admin/security/block',ip=>({ip,reason:'Blocked by administrator from Security centre'}),'IP blocked.');
+  bind('[data-security-unblock]','/api/admin/security/unblock',ip=>({ip}),'IP unblocked.');
+  bind('[data-security-whitelist]','/api/admin/security/whitelist',ip=>({ip,whitelisted:true}),'IP whitelisted.');
+  bind('[data-security-unwhitelist]','/api/admin/security/whitelist',ip=>({ip,whitelisted:false}),'IP removed from whitelist.');
+}
+async function renderSecurity(){
+  const host=$('#security-content');if(!host)return;
+  host.innerHTML='<p class="empty-note">Loading security events…</p>';
+  let dash;
+  try{dash=await api(`/api/admin/security?${securityQueryString()}`)}
+  catch(e){host.innerHTML=`<p class="empty-note">${esc(e.message)}</p>`;return}
+  const s=dash.summary||{};
+  const badge=$('#security-badge');
+  if(badge){const n=s.blockedIps||0;badge.hidden=!n;badge.textContent=n?String(n):''}
+  const cards=[
+    ['Blocked IPs',s.blockedIps??0,`${s.blocked||0} blocked requests`,'lock'],
+    ['Suspicious IPs',s.suspiciousIps??0,'risk score ≥ 25','eye'],
+    ['AI crawler claims',s.aiClaimedEvents??0,'self-declared UA — identity unverified','spark'],
+    ['Scraper tools',s.scrapers??0,'curl/python/headless detected','search'],
+    ['API abuse events',s.apiAbuse??0,'admin/API probing & floods','radio'],
+    ['Streaming protected',s.mediaProtected??0,'media 403s enforced','music'],
+    ['Challenged (429)',s.challenged??0,'rate-limited requests','settings'],
+    ['Whitelisted IPs',s.whitelistedIps??0,'trusted services allowed','check']
+  ];
+  const events=dash.events||[];
+  const eventRows=events.length?events.map(ev=>`<tr>
+      <td>${ago(ev.ts)}</td>
+      <td><b>${esc(ev.ip)}</b><small class="faint"> ${esc(ev.country||'XX')}${ev.asn?` · AS${esc(ev.asn)}`:''}</small></td>
+      <td>${securityLevelBadge(ev.level)}</td>
+      <td><span class="pill">${esc(ev.botClass)}</span><small class="faint"> ${esc(ev.botLabel||'')}</small></td>
+      <td class="mono">${esc(ev.method||'')} ${esc(ev.path||'')}</td>
+      <td>${esc(ev.reason||'')}</td>
+      <td>${ev.action==='blocked'?'<span class="badge-off">Blocked</span>':ev.action==='challenged'?'<span class="pill">Rate-limited</span>':'<span class="pill muted">Logged</span>'}</td>
+    </tr>`).join('')
+    :'<tr><td colspan="7"><p class="empty-note">No suspicious activity recorded yet. Scrapers, bot tools and API abuse will appear here live.</p></td></tr>';
+  const ipRows=(dash.ips||[]).length?(dash.ips||[]).map(r=>`<tr>
+      <td><b>${esc(r.ip)}</b><small class="faint"> ${esc(r.country||'XX')}${r.asn?` · AS${esc(r.asn)}`:''}</small></td>
+      <td>${securityLevelBadge(r.level)}<small class="faint"> score ${r.score||0}</small></td>
+      <td><span class="pill ${r.botClass==='browser'?'muted':''}">${esc(r.botClass)}</span><small class="faint"> ${esc(r.botLabel||'')}</small></td>
+      <td>${r.requests||0}<small class="faint"> req · ${ago(r.lastSeen)}</small></td>
+      <td><div class="row-actions">${r.whitelisted?'<span class="badge-live">Whitelisted</span>':r.blocked?'<span class="badge-off">Blocked</span>':'<span class="pill muted">Watching</span>'}${securityActionButtons(r)}</div></td>
+    </tr>`).join('')
+    :'<tr><td colspan="5"><p class="empty-note">No tracked IPs yet.</p></td></tr>';
+  host.innerHTML=`
+    <div class="stats-grid">${cards.map(([label,value,sub,ic])=>`<div class="stat"><div class="stat-top"><span>${label}</span>${icon(ic)}</div><strong>${value}</strong><small>${sub}</small></div>`).join('')}</div>
+    <div class="design-panel"><div class="panel-top"><div><h2>Recent security events</h2><p>Every suspicious request the server detected — with the evidence used. AI-crawler labels are <b>self-declared user-agents only</b>: IP/UA alone cannot prove which service sent a request, so they are scored, not assumed malicious.</p></div><span class="faint">${dash.eventsTotal||0} matching</span></div>
+      <div class="filter-bar">
+        <input id="sf-q" type="search" placeholder="Search IP, user-agent, path…" value="${esc(securityFilters.q)}">
+        <select id="sf-level"><option value="">Any level</option>${['critical','high','medium','low'].map(l=>`<option value="${l}" ${securityFilters.level===l?'selected':''}>${l}</option>`).join('')}</select>
+        <select id="sf-action"><option value="">Any action</option>${['blocked','challenged','logged'].map(a=>`<option value="${a}" ${securityFilters.action===a?'selected':''}>${a}</option>`).join('')}</select>
+        <select id="sf-category"><option value="">Any category</option>${['streaming-media','admin-api','api','guest-access','listeners','analytics','user-api'].map(c=>`<option value="${c}" ${securityFilters.category===c?'selected':''}>${c}</option>`).join('')}</select>
+        <button type="button" class="button button-primary" data-security-apply>Apply filters</button>
+      </div>
+      <div class="table-scroll"><table class="listener-table"><thead><tr><th>WHEN</th><th>SOURCE IP</th><th>THREAT</th><th>CLIENT</th><th>REQUEST</th><th>REASON</th><th>ACTION</th></tr></thead><tbody>${eventRows}</tbody></table></div>
+    </div>
+    <div class="design-panel"><div class="panel-top"><div><h2>Tracked IPs</h2><p>Highest-risk sources first. Block confirmed abuse, whitelist legitimate services (search engines, uptime monitors, your own IPs).</p></div></div>
+      <div class="table-scroll"><table class="listener-table"><thead><tr><th>IP</th><th>RISK</th><th>CLIENT</th><th>ACTIVITY</th><th>CONTROLS</th></tr></thead><tbody>${ipRows}</tbody></table></div>
+    </div>
+    <p class="fine-print">Protection is enforced in the Worker before routing: blocklisted IPs get 403, abusive automation is rate-limited then auto-blocked, and flagged clients must present a short-lived signed token (10 min) for audio. Legitimate browsers, members, admins and search bots are never impeded. FM streams are third-party URLs and are protected at the detection layer. This log records only security evidence (IP, country, ASN, user-agent, path) — no unrelated personal data.</p>`;
+  bindImages(host);
+  bindSecurityActions(host);
+}
+
+/* =========================================================================
    Help inbox
    ========================================================================= */
 async function renderHelp(){
@@ -932,6 +1029,8 @@ async function renderHelp(){
 }
 document.addEventListener('click',async e=>{
   const refresh=e.target.closest('#listeners-refresh');if(refresh){renderListeners();return}
+  const secRefresh=e.target.closest('#security-refresh');if(secRefresh){renderSecurity();return}
+  const secApply=e.target.closest('[data-security-apply]');if(secApply){readSecurityFilters();await renderSecurity();notify('Security filters applied.');return}
   const applyFilter=e.target.closest('[data-listener-apply]');
   if(applyFilter){readListenerFilters();await renderListeners();notify('Filters applied.');return}
   const resetFilter=e.target.closest('[data-listener-reset]');
