@@ -25,6 +25,8 @@ const STATE_KEY = 'security/state.json';
 const LOG_KEY = 'security/log.json';
 const MAX_LOG = 2000;
 const MAX_IPS = 3000;
+const MAX_RECENT_SEARCHES_PER_IP = 20;
+const MAX_RECENT_PATHS_PER_IP = 12;
 const MEDIA_TOKEN_TTL_MS = 10 * 60 * 1000;
 const BULK_MEDIA_DISTINCT_PER_MIN = 25;
 const ADMIN_PROBE_PER_MIN = 10;
@@ -66,7 +68,112 @@ function ensureState(raw) {
   const s = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : emptyState();
   s.totals = { ...emptyState().totals, ...(s.totals || {}) };
   s.ips = s.ips || {};
+  for (const row of Object.values(s.ips)) {
+    if (!row || typeof row !== 'object') continue;
+    row.recentSearches = Array.isArray(row.recentSearches) ? row.recentSearches : [];
+    row.recentPaths = Array.isArray(row.recentPaths) ? row.recentPaths.slice(0, MAX_RECENT_PATHS_PER_IP) : [];
+    row.lastPaths = Array.isArray(row.lastPaths) ? row.lastPaths.slice(0, MAX_RECENT_PATHS_PER_IP) : row.recentPaths;
+    row.searchCount = Number(row.searchCount) || row.recentSearches.length || 0;
+    row.lastSearchAt = Number(row.lastSearchAt) || 0;
+    row.lastCategory = row.lastCategory || '';
+    row.sourceKind = row.sourceKind || sourceKindFor(row.botClass || 'browser', row.botLabel || '');
+    row.sourceLabel = row.sourceLabel || row.botLabel || sourceLabelFor(row.sourceKind);
+  }
   return s;
+}
+
+function sourceKindFor(botClass, botLabel = '') {
+  const label = String(botLabel || '').toLowerCase();
+  if (botClass === 'known-search-bot') {
+    if (label.includes('google')) return 'googlebot';
+    if (label.includes('bing')) return 'bingbot';
+    if (label.includes('duckduck')) return 'duckduckbot';
+    if (label.includes('yandex')) return 'yandexbot';
+    if (label.includes('baidu')) return 'baiduspider';
+    if (label.includes('apple')) return 'applebot';
+    return 'search-bot';
+  }
+  if (botClass === 'ai-crawler-claimed') {
+    if (label.includes('gptbot')) return 'gptbot-claimed';
+    if (label.includes('chatgpt')) return 'chatgpt-claimed';
+    if (label.includes('claude')) return 'claude-claimed';
+    if (label.includes('anthropic')) return 'anthropic-claimed';
+    if (label.includes('ccbot')) return 'ccbot-claimed';
+    if (label.includes('perplexity')) return 'perplexity-claimed';
+    if (label.includes('cohere')) return 'cohere-claimed';
+    if (label.includes('meta')) return 'meta-claimed';
+    if (label.includes('google-extended')) return 'google-extended-claimed';
+    if (label.includes('bytespider')) return 'bytespider-claimed';
+    if (label.includes('diffbot')) return 'diffbot-claimed';
+    return 'ai-crawler-claimed';
+  }
+  if (botClass === 'scraper-tool') return 'scraper-tool';
+  if (botClass === 'unknown-automated') return 'unknown-automation';
+  return 'browser';
+}
+
+function sourceLabelFor(sourceKind, botLabel = '') {
+  if (botLabel) return botLabel;
+  const labels = {
+    'googlebot': 'Googlebot (self-declared)',
+    'bingbot': 'Bingbot (self-declared)',
+    'duckduckbot': 'DuckDuckBot (self-declared)',
+    'yandexbot': 'YandexBot (self-declared)',
+    'baiduspider': 'Baiduspider (self-declared)',
+    'applebot': 'Applebot (self-declared)',
+    'search-bot': 'Search bot (self-declared)',
+    'gptbot-claimed': 'GPTBot claim — identity unverified',
+    'chatgpt-claimed': 'ChatGPT-User claim — identity unverified',
+    'claude-claimed': 'Claude claim — identity unverified',
+    'anthropic-claimed': 'Anthropic claim — identity unverified',
+    'ccbot-claimed': 'CCBot claim — identity unverified',
+    'perplexity-claimed': 'Perplexity claim — identity unverified',
+    'cohere-claimed': 'Cohere claim — identity unverified',
+    'meta-claimed': 'Meta crawler claim — identity unverified',
+    'google-extended-claimed': 'Google-Extended claim — identity unverified',
+    'bytespider-claimed': 'Bytespider claim — identity unverified',
+    'diffbot-claimed': 'Diffbot claim — identity unverified',
+    'ai-crawler-claimed': 'AI crawler claim — identity unverified',
+    'scraper-tool': 'Automated scraping tool',
+    'unknown-automation': 'Unknown automation',
+    'browser': 'Browser / user',
+  };
+  return labels[sourceKind] || 'Browser / user';
+}
+
+function cleanSearchText(value) {
+  return typeof value === 'string'
+    ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+    : '';
+}
+
+async function cloneRequestBody(request) {
+  try {
+    if (!request || typeof request.clone !== 'function') return null;
+    return await request.clone().json();
+  } catch { return null; }
+}
+
+async function extractSearchQueries(request, url) {
+  const queries = [];
+  const found = new Set();
+  const add = (value) => {
+    const q = cleanSearchText(value);
+    if (q && !found.has(q.toLowerCase())) { found.add(q.toLowerCase()); queries.push(q); }
+  };
+  for (const key of ['q', 'query', 'search', 'keyword', 'term']) add(url.searchParams.get(key) || '');
+  if (['POST', 'PUT', 'PATCH'].includes((request.method || 'GET').toUpperCase())) {
+    const body = await cloneRequestBody(request);
+    if (body && typeof body === 'object') {
+      for (const key of ['query', 'q', 'search', 'keyword', 'term']) add(body[key] || '');
+      const events = Array.isArray(body.events) ? body.events : [];
+      for (const ev of events.slice(0, 100)) {
+        if (!ev || typeof ev !== 'object') continue;
+        if (ev.type === 'search' || ev.event === 'search') add(ev.query || ev.q || ev.search || '');
+      }
+    }
+  }
+  return queries.slice(0, MAX_RECENT_SEARCHES_PER_IP);
 }
 function ensureLog(raw) {
   const l = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : { events: [], updatedAt: Date.now() };
@@ -169,7 +276,10 @@ function ipRow(state, ip, cls, now) {
   if (!row) {
     row = state.ips[ip] = {
       ip, country: cls.country, asn: cls.asn, botClass: cls.botClass, botLabel: cls.botLabel,
+      sourceKind: sourceKindFor(cls.botClass, cls.botLabel),
+      sourceLabel: sourceLabelFor(sourceKindFor(cls.botClass, cls.botLabel), cls.botLabel),
       ua: cls.ua, firstSeen: now, lastSeen: now, requests: 0, events: 0,
+      searchCount: 0, lastSearchAt: 0, recentSearches: [], recentPaths: [], lastPaths: [], lastCategory: '',
       score: 0, level: 'low', blocked: false, blockReason: '', whitelisted: false,
       minute: minuteKey(now), minuteApi: 0, minuteAdmin: 0, mediaKeys: [],
     };
@@ -177,7 +287,21 @@ function ipRow(state, ip, cls, now) {
   row.lastSeen = now;
   if (cls.country && cls.country !== 'XX') row.country = cls.country;
   if (cls.asn) row.asn = cls.asn;
-  if (cls.botClass !== 'browser') { row.botClass = cls.botClass; row.botLabel = cls.botLabel; }
+  if (!Array.isArray(row.recentSearches)) row.recentSearches = [];
+  if (!Array.isArray(row.recentPaths)) row.recentPaths = [];
+  if (!Array.isArray(row.lastPaths)) row.lastPaths = row.recentPaths;
+  row.searchCount = Number(row.searchCount) || row.recentSearches.length || 0;
+  row.lastSearchAt = Number(row.lastSearchAt) || 0;
+  if (cls.botClass !== 'browser') {
+    row.botClass = cls.botClass;
+    row.botLabel = cls.botLabel;
+    row.sourceKind = sourceKindFor(cls.botClass, cls.botLabel);
+    row.sourceLabel = sourceLabelFor(row.sourceKind, cls.botLabel);
+  } else if (!row.sourceKind) {
+    row.sourceKind = 'browser';
+    row.sourceLabel = 'Browser / user';
+  }
+  if (cls.ua) row.ua = cls.ua;
   if (minuteKey(now) !== row.minute) {
     row.minute = minuteKey(now); row.minuteApi = 0; row.minuteAdmin = 0; row.mediaKeys = [];
     row.signalFlags = {};
@@ -233,16 +357,33 @@ export async function securityGate(request, env, url, ctx) {
     const row = ipRow(state, ip, cls, now);
     row.requests++;
     const category = categoryOf(url.pathname);
+    row.lastCategory = category;
+    const safePath = url.pathname.slice(0, 200);
+    row.recentPaths.unshift({ ts: now, method: (request.method || 'GET').slice(0, 10), path: safePath, category });
+    if (row.recentPaths.length > MAX_RECENT_PATHS_PER_IP) row.recentPaths.length = MAX_RECENT_PATHS_PER_IP;
+    row.lastPaths = row.recentPaths;
+    const searchQueries = await extractSearchQueries(request, url).catch(() => []);
+    if (searchQueries.length) {
+      row.searchCount = (row.searchCount || 0) + searchQueries.length;
+      row.lastSearchAt = now;
+      for (const q of searchQueries) {
+        row.recentSearches.unshift({ q, ts: now });
+        if (row.recentSearches.length > MAX_RECENT_SEARCHES_PER_IP) row.recentSearches.length = MAX_RECENT_SEARCHES_PER_IP;
+      }
+    }
     const isApi = url.pathname.startsWith('/api/');
     const isAdminPath = url.pathname.startsWith('/api/admin/');
     if (isApi) row.minuteApi++;
     if (isAdminPath) row.minuteAdmin++;
 
+    const sourceKind = sourceKindFor(cls.botClass, cls.botLabel);
     const baseEv = {
       ts: now, ip, country: cls.country, asn: cls.asn, ray: cls.ray,
       ua: cls.ua, botClass: cls.botClass, botLabel: cls.botLabel,
-      botScore: cls.botScore, path: url.pathname.slice(0, 200),
+      sourceKind, sourceLabel: sourceLabelFor(sourceKind, cls.botLabel),
+      botScore: cls.botScore, path: safePath,
       method: request.method, category,
+      searches: searchQueries,
     };
 
     // 1) Hard blocklist — always enforced (whitelist wins over auto rules).
@@ -396,6 +537,7 @@ export async function handleSecurityDashboardGet(env, url) {
     const level = (params.get('level') || '').toLowerCase();
     const action = (params.get('action') || '').toLowerCase();
     const category = (params.get('category') || '').toLowerCase();
+    const source = (params.get('source') || '').toLowerCase();
     const limit = Math.min(500, Math.max(1, Number(params.get('limit')) || 100));
 
     const [stateRaw, logRaw] = await Promise.all([
@@ -407,19 +549,46 @@ export async function handleSecurityDashboardGet(env, url) {
     const now = Date.now();
 
     let events = log.events.slice().sort((a, b) => b.ts - a.ts);
-    if (q) events = events.filter(e => (e.ip + ' ' + e.ua + ' ' + e.path + ' ' + e.botLabel).toLowerCase().includes(q));
+    if (q) events = events.filter(e => (e.ip + ' ' + e.ua + ' ' + e.path + ' ' + e.botLabel + ' ' + e.sourceKind + ' ' + e.sourceLabel + ' ' + (e.searches || []).join(' ')).toLowerCase().includes(q));
     if (level) events = events.filter(e => e.level === level);
     if (action) events = events.filter(e => e.action === action);
     if (category) events = events.filter(e => e.category === category);
+    if (source) events = events.filter(e => {
+      const kind = e.sourceKind || sourceKindFor(e.botClass || 'browser', e.botLabel || '');
+      if (source === 'ai') return e.botClass === 'ai-crawler-claimed';
+      if (source === 'search') return e.botClass === 'known-search-bot';
+      if (source === 'scraper') return e.botClass === 'scraper-tool' || e.botClass === 'unknown-automated';
+      return kind === source || e.botClass === source;
+    });
 
     const ips = Object.values(state.ips)
-      .map(r => ({
-        ip: r.ip, country: r.country, asn: r.asn, botClass: r.botClass, botLabel: r.botLabel,
-        ua: (r.ua || '').slice(0, 160), firstSeen: r.firstSeen, lastSeen: r.lastSeen,
-        requests: r.requests || 0, events: r.events || 0, score: r.score || 0, level: r.level || 'low',
-        blocked: !!r.blocked, blockReason: r.blockReason || '', whitelisted: !!r.whitelisted,
-        online: now - (r.lastSeen || 0) <= 5 * 60000,
-      }))
+      .map(r => {
+        const sourceKind = r.sourceKind || sourceKindFor(r.botClass || 'browser', r.botLabel || '');
+        return {
+          ip: r.ip, country: r.country, asn: r.asn, botClass: r.botClass, botLabel: r.botLabel,
+          sourceKind, sourceLabel: r.sourceLabel || sourceLabelFor(sourceKind, r.botLabel || ''),
+          ua: (r.ua || '').slice(0, 240), firstSeen: r.firstSeen, lastSeen: r.lastSeen,
+          firstSeenAt: r.firstSeen ? new Date(r.firstSeen).toISOString() : '',
+          lastSeenAt: r.lastSeen ? new Date(r.lastSeen).toISOString() : '',
+          requests: r.requests || 0, events: r.events || 0, score: r.score || 0, level: r.level || 'low',
+          searchCount: r.searchCount || 0,
+          lastSearchAt: r.lastSearchAt || 0,
+          lastSearchAtIso: r.lastSearchAt ? new Date(r.lastSearchAt).toISOString() : '',
+          recentSearches: (r.recentSearches || []).slice(0, MAX_RECENT_SEARCHES_PER_IP),
+          recentPaths: (r.recentPaths || r.lastPaths || []).slice(0, MAX_RECENT_PATHS_PER_IP),
+          lastPaths: (r.lastPaths || r.recentPaths || []).slice(0, MAX_RECENT_PATHS_PER_IP),
+          lastCategory: r.lastCategory || '',
+          blocked: !!r.blocked, blockReason: r.blockReason || '', whitelisted: !!r.whitelisted,
+          online: now - (r.lastSeen || 0) <= 5 * 60000,
+        };
+      })
+      .filter(r => {
+        if (!source) return true;
+        if (source === 'ai') return r.botClass === 'ai-crawler-claimed';
+        if (source === 'search') return r.botClass === 'known-search-bot';
+        if (source === 'scraper') return r.botClass === 'scraper-tool' || r.botClass === 'unknown-automated';
+        return r.sourceKind === source || r.botClass === source;
+      })
       .sort((a, b) => (b.score - a.score) || (b.lastSeen - a.lastSeen));
 
     const aiEvents = log.events.filter(e => e.botClass === 'ai-crawler-claimed').length;
@@ -430,7 +599,7 @@ export async function handleSecurityDashboardGet(env, url) {
       events: events.slice(0, limit),
       eventsTotal: events.length,
       ips,
-      filters: { q, level, action, category, limit },
+      filters: { q, level, action, category, source, limit },
     });
   } catch (e) {
     return json({ error: e.message || 'Could not load security dashboard.' }, 500);
