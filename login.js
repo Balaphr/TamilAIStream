@@ -945,7 +945,15 @@ function fallbackCopy(text) {
 document.addEventListener('DOMContentLoaded', () => {
     new ParticleSystem('particles-canvas');
     loadRememberedEmail();
-    
+
+    // Arrived from the guest gate's "Sign In" tap: drop the cursor straight
+    // into the email field so signing in takes one click and no hunting.
+    try {
+        if (new URLSearchParams(window.location.search).get('redirect')) {
+            setTimeout(function () { if (DOM.loginEmail) DOM.loginEmail.focus(); }, 60);
+        }
+    } catch (e) { /* ignore */ }
+
     setupDemoCopyButtons();
     
     if (Auth.isAuthenticated()) {

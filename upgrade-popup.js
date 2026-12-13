@@ -15,6 +15,8 @@ window.UpgradePopup = (function () {
     var _dismissCallback = null;
     var _currentReason = null;
     var _signingIn = false; // Sign In clicked: hide silently, never fire dismiss
+    var _mandatory = false;  // 90s limit reached: the screen cannot be dismissed
+    var _navigating = false; // Sign In already on its way to the login section
 
     // ─── Styling injection (once) ───
     var _stylesInjected = false;
@@ -248,8 +250,14 @@ window.UpgradePopup = (function () {
     }
 
     // ─── Show Popup ───
-    function show(reason, onDismiss) {
-        if (_visible) return;
+    function show(reason, onDismiss, opts) {
+        opts = opts || {};
+        if (_visible) {
+            // Already on screen: a later mandatory request upgrades the current
+            // popup in place instead of stacking a second one on top of it.
+            if (opts.mandatory) _applyMandatory();
+            return;
+        }
         // Never trap the user on the sign-in pages themselves: if they have
         // already chosen "Sign In", let them actually sign in. The mandatory
         // block re-appears on the next player page if still blocked.
@@ -260,6 +268,9 @@ window.UpgradePopup = (function () {
         _visible = true;
         _currentReason = reason;
         _dismissCallback = onDismiss || null;
+        _signingIn = false;
+        _navigating = false;
+        _mandatory = !!opts.mandatory;
 
         var isLogin = reason === 'login_required' || reason === 'guest_limit';
         var isExpired = reason === 'trial_expired';
@@ -277,6 +288,13 @@ window.UpgradePopup = (function () {
             : isExpired
             ? 'Your 1-month free trial has ended. Subscribe to Premium to keep enjoying unlimited music.'
             : 'Unlock the full Tamil AI Stream experience with Premium.';
+
+        // The 90s guest preview is over: this screen is a hard stop, so it is
+        // labelled and worded as the mandatory sign-in it is.
+        if (isLogin && _mandatory) {
+            title = 'Sign In to Continue';
+            message = 'Your free listening preview has ended. Sign in to keep listening to your favourite Tamil music.';
+        }
 
         // Build trial info section (if logged in and not expired)
         var trialInfoHTML = '';
@@ -310,14 +328,15 @@ window.UpgradePopup = (function () {
                 '<div class="feature-item"><i class="fas fa-check-circle"></i> Exclusive content</div>' +
             '</div>';
 
-        // Buttons
+        // Buttons. The mandatory screen offers exactly one action: sign in.
         var buttonsHTML = '';
         if (isLogin) {
             buttonsHTML =
                 '<button class="ac-popup-btn ac-popup-btn-primary" id="acPopupMainBtn">' +
-                    '<i class="fas fa-arrow-right-to-bracket"></i> Sign In' +
+                    '<i class="fas fa-arrow-right-to-bracket"></i> Sign In to Continue' +
                 '</button>' +
-                '<button class="ac-popup-btn ac-popup-btn-guest" id="acPopupGuestBtn">Continue as Guest (30s limit)</button>';
+                (_mandatory ? '' :
+                '<button class="ac-popup-btn ac-popup-btn-guest" id="acPopupGuestBtn">Continue as Guest (30s limit)</button>');
         } else {
             buttonsHTML =
                 '<button class="ac-popup-btn ac-popup-btn-premium" id="acPopupMainBtn">' +
@@ -332,7 +351,8 @@ window.UpgradePopup = (function () {
         _overlay.className = 'ac-popup-overlay';
         _overlay.innerHTML =
             '<div class="ac-popup" style="position:relative;">' +
-                '<button class="ac-popup-close" id="acPopupClose" aria-label="Close"><i class="fas fa-times"></i></button>' +
+                (_mandatory ? '' :
+                '<button class="ac-popup-close" id="acPopupClose" aria-label="Close"><i class="fas fa-times"></i></button>') +
                 (isLogin
                     ? '<div class="ac-popup-logo"><img src="/assets/logo.svg" alt="TamilAI.stream" width="64" height="64"></div>'
                     : '<div class="ac-popup-icon ' + iconClass + '"><i class="fas ' + iconFA + '"></i></div>') +
@@ -357,16 +377,23 @@ window.UpgradePopup = (function () {
         if (mainBtn) {
             mainBtn.addEventListener('click', function () {
                 if (isLogin) {
-                    // Go straight to the login page — hide silently first so
+                    // One click, one navigation: a second click while the first
+                    // is in flight must not re-open the popup or re-enter login.
+                    if (_navigating) return;
+                    _navigating = true;
+                    mainBtn.disabled = true;
+                    // Go straight to the login section — hide silently first so
                     // no dismiss/cancel callback can resume playback or
                     // re-trigger the popup while navigation is in flight.
                     _signingIn = true;
                     hide();
                     // Remember the intent across the navigation (bfcache /
-                    // back-button safe): site.js consumes this on return so
+                    // back-button safe): the page consumes this on return so
                     // the popup never re-fires immediately after coming back.
                     try { sessionStorage.setItem('tamilai_guest_signin_pending', '1'); } catch (e) {}
-                    var redirect = window.location.pathname.split('/').pop() || 'index.html';
+                    try { window.dispatchEvent(new CustomEvent('tamilai:signin-clicked')); } catch (e) {}
+                    var here = window.location.pathname.split('/').pop() || 'index.html';
+                    var redirect = here + window.location.search + window.location.hash;
                     window.location.href = 'login.html?redirect=' + encodeURIComponent(redirect);
                 } else {
                     // Show upgrade flow
@@ -406,6 +433,37 @@ window.UpgradePopup = (function () {
         if (e.key === 'Escape' && _visible && !_mandatory) {
             hide();
         }
+    }
+
+    /* A bfcache restore can bring back a popup that was already torn down:
+       drop the stale latch so the next gate can render again. A live
+       mandatory overlay is kept exactly as it was - it must not reopen. */
+    function _handlePageShow() {
+        if (_visible && (!_overlay || !_overlay.parentNode)) {
+            _visible = false;
+            _mandatory = false;
+            _signingIn = false;
+            _navigating = false;
+            _dismissCallback = null;
+            _currentReason = null;
+            document.removeEventListener('keydown', _handleEsc);
+        }
+    }
+    window.addEventListener('pageshow', _handlePageShow);
+
+    /* Turn the visible popup into the non-dismissible sign-in screen. */
+    function _applyMandatory() {
+        _mandatory = true;
+        _dismissCallback = null;
+        if (!_overlay) return;
+        var c = _overlay.querySelector('#acPopupClose');
+        if (c) c.remove();
+        var g = _overlay.querySelector('#acPopupGuestBtn');
+        if (g) g.remove();
+        var t = _overlay.querySelector('.ac-popup-title');
+        if (t) t.textContent = 'Sign In to Continue';
+        var m = _overlay.querySelector('.ac-popup-message');
+        if (m) m.textContent = 'Your free listening preview has ended. Sign in to keep listening to your favourite Tamil music.';
     }
 
     // ─── Hide Popup ───
@@ -508,26 +566,19 @@ window.UpgradePopup = (function () {
        Identical design to the login popup, but NOT dismissible: no Close
        button, no "Continue as Guest", overlay click and Escape are ignored.
        Used when the server-side guest record reaches the final stage. */
-    var _mandatory = false;
     function showMandatoryLogin() {
         if (_visible && _overlay) {
-            // Already showing (possibly dismissible): convert in place.
-            _mandatory = true;
-            var c1 = _overlay.querySelector('#acPopupClose');
-            if (c1) c1.style.display = 'none';
-            var g1 = _overlay.querySelector('#acPopupGuestBtn');
-            if (g1) g1.style.display = 'none';
+            // Already showing (possibly dismissible): convert in place so the
+            // listener never sees two stacked screens.
+            _applyMandatory();
             return;
         }
         if (_visible) return;
-        _mandatory = true;
-        show('login_required', null);
-        if (!_overlay) { _mandatory = false; return; }
-        var closeBtn = _overlay.querySelector('#acPopupClose');
-        if (closeBtn) closeBtn.style.display = 'none';
-        var guestBtn = _overlay.querySelector('#acPopupGuestBtn');
-        if (guestBtn) guestBtn.style.display = 'none';
+        show('login_required', null, { mandatory: true });
     }
+
+    /* True while the non-dismissible 90s sign-in screen is on screen. */
+    function isMandatory() { return _visible && _mandatory; }
 
     // ─── Show Trial Expired Popup (shortcut) ───
     function showTrialExpiredPopup(onDismiss) {
@@ -548,6 +599,7 @@ window.UpgradePopup = (function () {
         showMandatoryLogin: showMandatoryLogin,
         showTrialExpiredPopup: showTrialExpiredPopup,
         showUpgradePopup: showUpgradePopup,
+        isMandatory: isMandatory,
         isVisible: function () { return _visible; },
     };
 })();

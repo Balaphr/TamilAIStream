@@ -228,8 +228,15 @@ window.Auth = (function () {
         var target = 'index.html';
         try {
             var r = new URLSearchParams(window.location.search).get('redirect');
-            if (r && decodeURIComponent(r).trim()) {
-                var decoded = decodeURIComponent(r).trim();
+            if (r && r.trim()) {
+                // URLSearchParams has already decoded once. A second pass only
+                // helps legacy double-encoded links, and must never abort the
+                // whole lookup — a stray '%' used to throw here and silently
+                // bounce the listener to index.html after login.
+                var decoded = r.trim();
+                if (/%[0-9A-Fa-f]{2}/.test(decoded)) {
+                    try { decoded = decodeURIComponent(decoded).trim() || decoded; } catch (e) { /* keep once-decoded */ }
+                }
                 // Block open redirects / absolute URLs.
                 if (!/^(https?:)?\/\//i.test(decoded) &&
                     !decoded.startsWith('login.html') &&

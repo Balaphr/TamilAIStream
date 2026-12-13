@@ -198,13 +198,61 @@ window.AccessControl = (function () {
         } catch (e) { return false; }
     }
 
+    // ─── Gate resume marker ───
+    // Written when the 30/60/90s sign-in screen pauses playback, consumed by
+    // script.js after a successful login so the same song resumes at the same
+    // second instead of a silently paused player. Scoped 'ac' so it can never
+    // be confused with the website (index.html) gate marker.
+    var GATE_RESUME_KEY = 'tamilai-gate-resume';
+    var GATE_RESUME_TTL_MS = 6 * 60 * 60 * 1000;
+
+    function clearGateResume() {
+        try {
+            var v = JSON.parse(localStorage.getItem(GATE_RESUME_KEY) || 'null');
+            if (!v || v.scope === 'ac') localStorage.removeItem(GATE_RESUME_KEY);
+        } catch (e) {
+            try { localStorage.removeItem(GATE_RESUME_KEY); } catch (e2) { /* ignore */ }
+        }
+    }
+
+    function readGateResume() {
+        try {
+            var v = JSON.parse(localStorage.getItem(GATE_RESUME_KEY) || 'null');
+            if (!v || v.scope !== 'ac') return null;
+            if (Date.now() - (v.ts || 0) > GATE_RESUME_TTL_MS) { clearGateResume(); return null; }
+            return v;
+        } catch (e) { return null; }
+    }
+
+    function saveGateResume(audioEl) {
+        try {
+            var position = 0;
+            if (audioEl && typeof audioEl.currentTime === 'number' && audioEl.currentTime > 0) {
+                position = audioEl.currentTime;
+            }
+            var prev = readGateResume();
+            // Never let a later pause at an earlier second clobber a better one.
+            if (prev && typeof prev.position === 'number' && prev.position > position) {
+                position = prev.position;
+            }
+            localStorage.setItem(GATE_RESUME_KEY, JSON.stringify({
+                ts: Date.now(),
+                scope: 'ac',
+                id: (prev && prev.id) || '',
+                position: position
+            }));
+        } catch (e) { /* ignore */ }
+    }
+
     function showMandatoryLoginPopup() {
         if (isSignInPage()) return;
         stopGuestTimer();
         if (window.UpgradePopup && typeof UpgradePopup.showMandatoryLogin === 'function') {
             UpgradePopup.showMandatoryLogin();
         } else {
-            showAccessPopup('login_required');
+            // Fallback must be non-dismissible too — a dismissible screen here
+            // is exactly the "popup keeps coming back" loop.
+            _showBuiltinPopup('login_required', null, true);
         }
     }
 
@@ -399,6 +447,13 @@ window.AccessControl = (function () {
     }
 
     function pauseAndShowLogin(audioEl) {
+        // Flush whatever is still in the reporting buffer first, so the server
+        // record (and the mandatory-stage decision below) is never a step
+        // behind what the listener actually heard.
+        var pendingFlush = _guestReportedMs;
+        _guestReportedMs = 0;
+        if (pendingFlush > 0 && isGuestContext()) trackGuest('progress', pendingFlush);
+
         // Pause the audio
         if (audioEl) {
             try {
@@ -413,12 +468,19 @@ window.AccessControl = (function () {
             try { window.pauseStation(); } catch (e) { /* ignore */ }
         }
 
+        // Remember exactly where we stopped so login can resume here.
+        saveGateResume(audioEl);
+
         // Server is authoritative: blocked (3rd popup reached) => mandatory
         // login that cannot be dismissed; otherwise show the normal popup
         // and, on "Continue as Guest", record the cancel + resume playback.
         var stage = (_guestServer && typeof _guestServer.stage === 'number') ? _guestServer.stage : 0;
         var played = (_guestServer && _guestServer.playedMs) ? _guestServer.playedMs : (_guestElapsed * 1000);
-        if (isGuestBlocked() || stage >= 3 || played >= GUEST_TRIAL_SECONDS * 3 * 1000) {
+        var converted = !!(_guestServer && _guestServer.converted);
+        // The local mirror is checked too: on a slow network the server may
+        // not have answered yet, but 90s has already been reached locally.
+        var localStage = Math.floor(_guestElapsed / GUEST_TRIAL_SECONDS);
+        if (!converted && (isGuestBlocked() || stage >= 3 || localStage >= 3 || played >= GUEST_TRIAL_SECONDS * 3 * 1000)) {
             trackGuest('popup');
             showMandatoryLoginPopup();
             return;
@@ -426,6 +488,7 @@ window.AccessControl = (function () {
         showAccessPopup('login_required', function () {
             // Dismissed via "Continue as Guest" (popups 1–2): record the
             // attempt server-side and resume listening for the next window.
+            clearGateResume();
             if (!isGuestContext()) { syncGuestLoginCleared(); return; }
             trackGuest('cancel').then(function (data) {
                 if (data && data.blocked && !data.converted) { showMandatoryLoginPopup(); return; }
@@ -441,6 +504,10 @@ window.AccessControl = (function () {
     function showAccessPopup(reason, onResolve) {
         if (isSignInPage()) return;
         if (_popupShown) return;
+        // Never stack behind — or latch onto — a mandatory block that is
+        // already on screen: the latch would never clear again and no future
+        // popup could ever be rendered.
+        if (window.UpgradePopup && typeof UpgradePopup.isVisible === 'function' && UpgradePopup.isVisible()) return;
         _popupShown = true;
 
         // Delegate to UpgradePopup if loaded
@@ -449,6 +516,11 @@ window.AccessControl = (function () {
                 _popupShown = false;
                 if (onResolve) onResolve();
             });
+            // If it declined to render (sign-in page, or a block already up),
+            // release the latch so a later popup is still possible.
+            if (typeof UpgradePopup.isVisible === 'function' && !UpgradePopup.isVisible()) {
+                _popupShown = false;
+            }
         } else {
             // Fallback: built-in popup
             _showBuiltinPopup(reason, function () {
@@ -469,18 +541,21 @@ window.AccessControl = (function () {
     // ─── Built-in Fallback Popup ───
     var _popupEl = null;
 
-    function _showBuiltinPopup(reason, onResolve) {
+    function _showBuiltinPopup(reason, onResolve, mandatory) {
         if (isSignInPage()) { if (onResolve) onResolve(); return; }
         _hideBuiltinPopup();
+        mandatory = !!mandatory;
 
         var isLogin = reason === 'login_required' || reason === 'guest_limit';
         var isExpired = reason === 'trial_expired';
 
-        var title = isLogin ? 'Login Required' : 'Subscription Required';
+        var title = mandatory ? 'Sign In to Continue' : (isLogin ? 'Login Required' : 'Subscription Required');
         var message = isLogin
-            ? 'Sign in to continue listening to your favorite Tamil music. You get a 1-month free trial after login!'
+            ? (mandatory
+                ? 'Your free listening preview has ended. Sign in to keep listening to your favourite Tamil music.'
+                : 'Sign in to continue listening to your favorite Tamil music. You get a 1-month free trial after login!')
             : 'Your free trial has expired. Upgrade to Premium to continue listening without interruptions.';
-        var btnText = isLogin ? 'Sign In' : 'Upgrade Now';
+        var btnText = isLogin ? 'Sign In to Continue' : 'Upgrade Now';
         var btnClass = isLogin ? 'ac-popup-btn-primary' : 'ac-popup-btn-premium';
 
         _popupEl = document.createElement('div');
@@ -494,7 +569,7 @@ window.AccessControl = (function () {
                 '<p class="ac-popup-message">' + message + '</p>' +
                 '<div class="ac-popup-buttons">' +
                     '<button class="ac-popup-btn ' + btnClass + '" id="acPopupMainBtn">' + btnText + '</button>' +
-                    (isLogin ? '<button class="ac-popup-btn ac-popup-btn-guest" id="acPopupGuestBtn">Continue as Guest</button>' : '') +
+                    (isLogin && !mandatory ? '<button class="ac-popup-btn ac-popup-btn-guest" id="acPopupGuestBtn">Continue as Guest</button>' : '') +
                 '</div>' +
             '</div>';
 
@@ -504,13 +579,22 @@ window.AccessControl = (function () {
         // Event listeners
         var mainBtn = _popupEl.querySelector('#acPopupMainBtn');
         var guestBtn = _popupEl.querySelector('#acPopupGuestBtn');
+        var navigating = false;
 
         if (mainBtn) {
             mainBtn.addEventListener('click', function () {
+                // One click, one navigation — a second click must not re-open
+                // the popup or re-enter the login flow.
+                if (navigating) return;
+                navigating = true;
+                mainBtn.disabled = true;
                 _hideBuiltinPopup();
                 _popupShown = false;
                 if (isLogin) {
-                    window.location.href = 'login.html?redirect=' + encodeURIComponent(window.location.pathname.split('/').pop() || 'index.html');
+                    try { sessionStorage.setItem('tamilai_guest_signin_pending', '1'); } catch (e) { /* ignore */ }
+                    try { window.dispatchEvent(new CustomEvent('tamilai:signin-clicked')); } catch (e) { /* ignore */ }
+                    var here = window.location.pathname.split('/').pop() || 'index.html';
+                    window.location.href = 'login.html?redirect=' + encodeURIComponent(here + window.location.search + window.location.hash);
                 } else {
                     // Navigate to premium/upgrade page or show upgrade flow
                     if (window.UpgradePopup && typeof UpgradePopup.showUpgradeFlow === 'function') {
@@ -572,6 +656,7 @@ window.AccessControl = (function () {
         // of songs OR FM until login. Applies at every play entry point.
         if (isGuestContext() && isGuestBlocked()) {
             if (audioElement) { try { audioElement.pause(); } catch (e) { /* ignore */ } }
+            saveGateResume(audioElement);
             showMandatoryLoginPopup();
             return false;
         }
@@ -671,11 +756,46 @@ window.AccessControl = (function () {
     }
 
     // ─── Initialize ───
+    function handlePageShow() {
+        // A bfcache restore can bring back a page whose popup was already
+        // torn down: drop the stale latch so the next gate can render again.
+        if (_popupEl && !_popupEl.parentNode) _popupEl = null;
+        var popupUp = (window.UpgradePopup && typeof UpgradePopup.isVisible === 'function' && UpgradePopup.isVisible())
+            || !!_popupEl;
+        _popupShown = popupUp;
+
+        var signedIn = isLoggedIn() && !isGuest();
+        if (signedIn) {
+            stopGuestTimer();
+            syncGuestLoginCleared();
+            // Coming back signed in with a gate pause still pending (login
+            // happened on another page/tab, or the user pressed Back): tell
+            // the player to restore the exact song and position.
+            if (readGateResume()) {
+                try { window.dispatchEvent(new CustomEvent('tamilai:gate-resume')); } catch (e) { /* ignore */ }
+            }
+            return;
+        }
+
+        // Returned unsigned after tapping Sign In: stay paused, show nothing.
+        // Re-firing the popup here is what made the listener loop.
+        var pendingSignIn = false;
+        try { pendingSignIn = sessionStorage.getItem('tamilai_guest_signin_pending') === '1'; } catch (e) { /* ignore */ }
+        if (pendingSignIn) {
+            try { sessionStorage.removeItem('tamilai_guest_signin_pending'); } catch (e) { /* ignore */ }
+            return;
+        }
+
+        if (isSignInPage()) return;
+        if (isGuestContext() && isGuestBlocked()) showMandatoryLoginPopup();
+    }
+
     function init() {
         _wasLoggedIn = isLoggedIn() && !isGuest();
         try {
             window.addEventListener('storage', watchGuestIdentityTransition);
             window.addEventListener('focus', watchGuestIdentityTransition);
+            window.addEventListener('pageshow', handlePageShow);
         } catch (e) { /* ignore */ }
         // Auto-start trial for newly logged-in users who don't have one
         if (isLoggedIn() && !isGuest()) {
@@ -697,6 +817,9 @@ window.AccessControl = (function () {
         fetchGuestStatus().then(function (data) {
             if (!data || !data.ok) return;
             if (data.blocked && !data.converted && isGuestContext()) {
+                // Remember the session so a successful login can put the
+                // listener back on the exact song and second they left off.
+                saveGateResume(_currentAudioEl);
                 showMandatoryLoginPopup();
             }
         });

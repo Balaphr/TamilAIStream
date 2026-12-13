@@ -54,15 +54,21 @@ async function writeRecord(env, rec) {
 }
 
 function publicView(rec) {
+  const blocked = !!rec.blocked && !rec.converted;
+  const playedMs = rec.playedMs || 0;
   return {
     ok: true,
     vid: rec.vid,
     stage: rec.stage,                    // popups already shown (0..3)
-    blocked: !!rec.blocked,              // mandatory login reached
-    playedMs: rec.playedMs || 0,         // cumulative guest listening
+    blocked,                             // mandatory login reached
+    playedMs,                            // cumulative guest listening
     windowMs: GUEST_WINDOW_MS,
-    remainingMs: Math.max(0, GUEST_WINDOW_MS - ((rec.playedMs || 0) % GUEST_WINDOW_MS)),
+    // A blocked guest has no time left. Otherwise an exact multiple of the
+    // window (0s, 30s, 60s...) means a whole fresh window just opened.
+    remainingMs: blocked ? 0 : Math.max(0, GUEST_WINDOW_MS - (playedMs % GUEST_WINDOW_MS)),
     converted: !!rec.converted,
+    attempts: rec.attempts || 0,         // "Continue as Guest" dismissals
+    blockedAt: rec.blockedAt || 0,
   };
 }
 
@@ -78,7 +84,7 @@ export async function handleGuestStatusGet(request, env, url) {
     if (!vid) return json({ error: 'vid is required.' }, 400);
     const rec = await readRecord(env, vid);
     if (!rec) {
-      return json({ ok: true, vid, stage: 0, blocked: false, playedMs: 0, windowMs: GUEST_WINDOW_MS, remainingMs: GUEST_WINDOW_MS, converted: false });
+      return json({ ok: true, vid, stage: 0, blocked: false, playedMs: 0, windowMs: GUEST_WINDOW_MS, remainingMs: GUEST_WINDOW_MS, converted: false, attempts: 0, blockedAt: 0 });
     }
     return json(publicView(rec));
   } catch (e) {
@@ -99,20 +105,31 @@ export async function handleGuestTrackPost(request, env) {
 
     let rec = await readRecord(env, vid);
     if (!rec) {
-      rec = { vid, stage: 0, playedMs: 0, blocked: false, converted: false, firstSeen: now, updatedAt: now };
+      rec = { vid, stage: 0, playedMs: 0, blocked: false, converted: false, attempts: 0, firstSeen: now, updatedAt: now };
     }
 
     if (action === 'login') {
       // Successful login removes the restriction permanently for this vid.
       rec.converted = true;
       rec.blocked = false;
+      rec.blockedAt = 0;
       rec.playedMs = 0;
       rec.stage = 0;
+      rec.attempts = 0;
       await writeRecord(env, rec);
       return json(publicView(rec));
     }
 
     if (rec.converted) return json(publicView(rec));
+
+    // The block is sticky: only the 'login' action above may clear it.
+    // Recording it here keeps the timestamp stable across repeat reports.
+    const markBlocked = () => {
+      if (!rec.blocked) {
+        rec.blocked = true;
+        rec.blockedAt = now;
+      }
+    };
 
     if (action === 'progress') {
       let delta = Number(body.deltaMs);
@@ -121,7 +138,7 @@ export async function handleGuestTrackPost(request, env) {
       rec.playedMs = (rec.playedMs || 0) + delta;
       const shouldStage = stageFor(rec.playedMs);
       if (shouldStage > rec.stage) rec.stage = shouldStage;
-      if (rec.playedMs >= GUEST_WINDOW_MS * GUEST_MAX_POPUPS) rec.blocked = true;
+      if (rec.playedMs >= GUEST_WINDOW_MS * GUEST_MAX_POPUPS) markBlocked();
       await writeRecord(env, rec);
       return json(publicView(rec));
     }
@@ -130,7 +147,7 @@ export async function handleGuestTrackPost(request, env) {
       // A popup boundary was reached on the client — record it server-side.
       const shouldStage = Math.max(rec.stage || 0, stageFor(rec.playedMs || 0));
       rec.stage = Math.min(GUEST_MAX_POPUPS, shouldStage);
-      if (rec.stage >= GUEST_MAX_POPUPS) rec.blocked = true;
+      if (rec.stage >= GUEST_MAX_POPUPS) markBlocked();
       await writeRecord(env, rec);
       return json(publicView(rec));
     }
@@ -143,7 +160,8 @@ export async function handleGuestTrackPost(request, env) {
       // threshold (90s cumulative), which the 'popup' action records.
       const shouldStage = Math.max(rec.stage || 0, stageFor(rec.playedMs || 0));
       rec.stage = Math.min(GUEST_MAX_POPUPS, shouldStage);
-      if (rec.playedMs >= GUEST_WINDOW_MS * GUEST_MAX_POPUPS) rec.blocked = true;
+      rec.attempts = (rec.attempts || 0) + 1;
+      if (rec.playedMs >= GUEST_WINDOW_MS * GUEST_MAX_POPUPS) markBlocked();
       await writeRecord(env, rec);
       return json(publicView(rec));
     }

@@ -17,37 +17,79 @@ const fallback='/assets/fallback-cover.jpg';
    Stage/block state lives on the server keyed by the persistent guest id,
    so refresh / tab close / revisit never resets the attempt count. */
 const GUEST_ACCESS_KEY='tamilai_guest_id';
-let guestServerState=null,guestReportedMs=0,guestGateBusy=false,guestLoginSynced=false,guestLastShownStage=0,gatePausedItemId=null;
+/* Where the guest gate stopped the current song. Survives the round trip to
+   login.html and back so a successful sign-in resumes the same song on the
+   same second instead of restarting it or landing on the homepage. */
+const GATE_RESUME_KEY='tamilai-gate-resume';
+let guestServerState=null,guestReportedMs=0,guestGateBusy=false,guestLoginSynced=false,guestLastShownStage=0,gatePausedItemId=null,guestSeeded=false;
 function guestAccessId(){
   let id='';try{id=localStorage.getItem(GUEST_ACCESS_KEY)||''}catch{}
   if(!id){id='g_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,12);try{localStorage.setItem(GUEST_ACCESS_KEY,id)}catch{}}
   return id;
 }
 function rotateGuestAccessId(){try{localStorage.removeItem(GUEST_ACCESS_KEY)}catch{}guestAccessId();guestServerState=null;guestReportedMs=0;guestLoginSynced=false}
+/* Every guest call is abort-bounded: a hung request must never leave the
+   player paused waiting on a popup that the network can no longer deliver. */
+function guestFetch(url,opts){
+  try{
+    if(typeof AbortController==='undefined')return fetch(url,opts);
+    const ctrl=new AbortController();
+    const t=setTimeout(()=>{try{ctrl.abort()}catch{}},8000);
+    const o=Object.assign({},opts||{});
+    o.signal=ctrl.signal;
+    return fetch(url,o).then(r=>{clearTimeout(t);return r},e=>{clearTimeout(t);throw e});
+  }catch(e){return fetch(url,opts)}
+}
+function withTimeout(p,ms){
+  return Promise.race([p,new Promise(r=>{const t=setTimeout(()=>r(null),ms);(p&&typeof p.then==='function')&&p.then(()=>clearTimeout(t),()=>clearTimeout(t))})]);
+}
 async function fetchGuestAccess(){
   try{
-    const r=await fetch(`/api/guest/status?vid=${encodeURIComponent(guestAccessId())}`,{credentials:'same-origin'});
-    if(!r.ok)return null;
+    const r=await guestFetch(`/api/guest/status?vid=${encodeURIComponent(guestAccessId())}`,{credentials:'same-origin'});
+    if(!r.ok){guestSeeded=true;return null}
     const d=await r.json();
     if(d&&d.ok){guestServerState=d;listenedSeconds=Math.floor((d.playedMs||0)/1000)}
+    guestSeeded=true;
     return guestServerState;
-  }catch{return guestServerState}
+  }catch{guestSeeded=true;return guestServerState}
 }
 async function trackGuestAccess(action,deltaMs){
   try{
     const body={vid:guestAccessId(),action};
     if(typeof deltaMs==='number')body.deltaMs=Math.round(deltaMs);
-    const r=await fetch('/api/guest/track',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const r=await guestFetch('/api/guest/track',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok)return guestServerState;
     const d=await r.json();
     if(d&&d.ok){guestServerState=d;listenedSeconds=Math.floor((d.playedMs||0)/1000)}
     return guestServerState;
   }catch{return guestServerState}
 }
+/* ---------- gate pause bookkeeping (survives the login round trip) ---------- */
+function saveGateResume(){
+  try{
+    if(!state.currentId)return;
+    let pos=audio.ended?0:Math.round(audio.currentTime||0);
+    if(!(pos>0)&&resumeId===state.currentId&&resumePosition>0)pos=Math.round(resumePosition);
+    localStorage.setItem(GATE_RESUME_KEY,JSON.stringify({scope:'site',id:state.currentId,pos,page:location.pathname+location.search+location.hash,ts:Date.now()}));
+  }catch{}
+}
+function clearGateResume(){try{localStorage.removeItem(GATE_RESUME_KEY)}catch{}}
+function readGateResume(scope){
+  try{
+    const raw=localStorage.getItem(GATE_RESUME_KEY);if(!raw)return null;
+    const v=JSON.parse(raw);if(!v||!v.id)return null;
+    if(scope&&v.scope!==scope)return null;
+    /* A marker older than the login round trip is stale - never autoplay it. */
+    if(Date.now()-(Number(v.ts)||0)>6*3600000){if(!scope||v.scope===scope)clearGateResume();return null}
+    return v;
+  }catch{return null}
+}
 function guestShowMandatory(){
   guestGateLocked=true;userPaused=true;
   if(state.currentId&&!audio.paused&&!audio.ended)gatePausedItemId=state.currentId;
   audio.pause();
+  /* Remember the exact second the gate stopped so login can resume it. */
+  saveNowPlaying();saveGateResume();
   if(window.UpgradePopup&&typeof UpgradePopup.showMandatoryLogin==='function')UpgradePopup.showMandatoryLogin();
   else openLogin();
 }
@@ -58,6 +100,7 @@ function guestShowPopup(){
   userPaused=true;
   if(state.currentId&&!audio.paused&&!audio.ended)gatePausedItemId=state.currentId;
   audio.pause();
+  saveNowPlaying();saveGateResume();
   const done=()=>{guestGateBusy=false};
   if(window.UpgradePopup&&typeof UpgradePopup.show==='function'){
     UpgradePopup.show('login_required',()=>{
@@ -66,7 +109,7 @@ function guestShowPopup(){
       trackGuestAccess('cancel').then(d=>{
         if(d&&d.blocked&&!d.converted){guestShowMandatory();return}
         // Continue as Guest: resume the same song at the same position.
-        gatePausedItemId=null;
+        gatePausedItemId=null;clearGateResume();
         if(audio.paused&&state.currentId&&!audio.ended){userPaused=false;const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
       });
     });
@@ -76,16 +119,37 @@ async function guestGateReached(){
   /* In-flight latch: set SYNCHRONOUSLY so concurrent clock branches (server
      progress reply + local mirror) can never double-fire the popup. */
   if(guestGateBusy)return;guestGateBusy=true;
-  const d=await trackGuestAccess('popup');
-  if(d&&d.blocked&&!d.converted){guestLastShownStage=3;guestShowMandatory();return}
+  /* Flush everything counted locally but not yet reported. Without this the
+     server could still sit below 90s when the client has already reached it,
+     which turned the mandatory screen into a third dismissible popup. */
+  if(guestReportedMs>0){const p=guestReportedMs;guestReportedMs=0;await withTimeout(trackGuestAccess('progress',p),4000)}
+  const d=await withTimeout(trackGuestAccess('popup'),4000);
+  const blocked=(d&&d.blocked&&!d.converted)||guestLastShownStage>=3;
+  if(blocked){guestLastShownStage=3;guestShowMandatory();return}
   guestLastShownStage=d?Math.max(guestLastShownStage,d.stage||0):guestLastShownStage;
   guestShowPopup();
 }
 /* After a successful login the gate-paused song continues from the exact
-   position it was paused at (the element was never unloaded) — it does not
-   restart and does not stay stuck paused. */
+   position it was paused at. The element may still be loaded (in-page sign
+   in) or may have been rebuilt by the redirect back from login.html - both
+   paths resume the same song at the same second, never from 0:00. */
 function guestResumeAfterLogin(){
   guestGateLocked=false;
+  const gate=readGateResume('site');
+  if(gate&&gate.id===state.currentId){
+    clearGateResume();
+    resumeId=gate.id;
+    resumePosition=Math.max(0,Number(gate.pos)||0);
+    userPaused=false;
+    if(audio.paused&&!audio.ended&&(audio.currentSrc||audio.src)){
+      try{if(resumePosition>0&&Math.abs((audio.currentTime||0)-resumePosition)>1)audio.currentTime=resumePosition}catch{}
+      const p=audio.play();if(p&&p.catch)p.catch(()=>{})
+      return;
+    }
+    if(audio.paused&&!audio.ended&&state.currentId){playItem(state.currentId,true);return}
+    return;
+  }
+  if(gate&&gate.id!==state.currentId)clearGateResume();
   if(!gatePausedItemId||gatePausedItemId!==state.currentId){gatePausedItemId=null;return}
   gatePausedItemId=null;userPaused=false;
   if(audio.paused&&!audio.ended){const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
@@ -528,6 +592,16 @@ function warmHls(){
 function usesHlsJs(item){
   return !!item && item.format==='hls' && !audio.canPlayType('application/vnd.apple.mpegurl');
 }
+/* Tag R2 media with the persistent guest id so the server can hard-block the
+   stream once the 90s limit is reached (members are exempt server-side). */
+function guestMediaUrl(url){
+  try{
+    if(access.loggedIn||typeof url!=='string'||!url)return url;
+    if(url.indexOf('/api/media/')===-1)return url;
+    if(/[?&]vid=/.test(url))return url;
+    return url+(url.indexOf('?')===-1?'?':'&')+'vid='+encodeURIComponent(guestAccessId());
+  }catch{return url}
+}
 async function playItem(id,force=false,opts={}){
  const item=site.items.find(x=>x.id===id)||(downloads.has(id)?{id,name:downloads.get(id).name,mediaType:'song',category:'Saved offline',format:'direct',coverUrl:downloads.get(id).cover}:null);
  if(!item)return;
@@ -540,7 +614,8 @@ async function playItem(id,force=false,opts={}){
  else if(!(resumeId===id&&resumePosition>0&&!audio.ended))resumePosition=0;
  resumeId=id;userPaused=false;
  stopLoading();
- const sameSource=!force && id===state.currentId && !audio.ended && activeStreamUrl===item.streamUrl;
+ const mediaUrl=guestMediaUrl(item.streamUrl);
+ const sameSource=!force && id===state.currentId && !audio.ended && activeStreamUrl===mediaUrl;
  state.currentId=id;state.playing=false;state.startFailed=false;
  /* Source first, paint second. Everything below that touches the DOM
     (startLoading -> updatePlayerUI -> syncCards) used to run before
@@ -561,14 +636,14 @@ async function playItem(id,force=false,opts={}){
      const buf=prefs.data?12:30;
       hls=new Hls({enableWorker:true,lowLatencyMode:false,maxBufferLength:buf,backBufferLength:buf>15?15:5,maxMaxBufferLength:buf*2,startFragPrefetch:true});
      hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&generation===playGeneration){stopLoading();state.playing=false;state.startFailed=true;updatePlayerUI();toast(`${item.name||'This stream'} is unavailable on your network right now.`);hls.destroy();hls=null}});
-     hls.loadSource(item.streamUrl);hls.attachMedia(audio);activeStreamUrl=item.streamUrl;
-   } else if(downloads.has(id)){
-     if(!blobUrls.has(id)&&downloads.get(id).blob)blobUrls.set(id,URL.createObjectURL(downloads.get(id).blob));
-     const local=blobUrls.get(id);
-     if(local){audio.src=local;state.offlinePlayback=true;activeStreamUrl='blob:'+id}
-     else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;}
-     startLoading();
-   } else {audio.src=item.streamUrl;state.offlinePlayback=false;activeStreamUrl=item.streamUrl;startLoading();}
+      hls.loadSource(mediaUrl);hls.attachMedia(audio);activeStreamUrl=mediaUrl;
+    } else if(downloads.has(id)){
+      if(!blobUrls.has(id)&&downloads.get(id).blob)blobUrls.set(id,URL.createObjectURL(downloads.get(id).blob));
+      const local=blobUrls.get(id);
+      if(local){audio.src=local;state.offlinePlayback=true;activeStreamUrl='blob:'+id}
+      else {audio.src=mediaUrl;state.offlinePlayback=false;activeStreamUrl=mediaUrl;}
+      startLoading();
+    } else {audio.src=mediaUrl;state.offlinePlayback=false;activeStreamUrl=mediaUrl;startLoading();}
    if(resumePosition>0&&resumeId===id&&!sameSource){
      const target=resumePosition;
      const seekBack=()=>{audio.removeEventListener('loadedmetadata',seekBack);try{if(Number.isFinite(audio.duration)&&audio.duration>target+0.5)audio.currentTime=target}catch{}};
@@ -1006,6 +1081,8 @@ async function signOut(){
   /* Logout starts a brand-new guest session: rotate the guest-access id so
      the previous account's converted record can never carry over. */
   rotateGuestAccessId();
+  /* The gate never resumes a song for a signed-out listener. */
+  clearGateResume();gatePausedItemId=null;
   /* The Auth session has to end too. Without this the account chip, the plan
      gates and the listener analytics all kept reporting the previous member
      after the visitor had already pressed Sign out. */
@@ -1088,9 +1165,12 @@ setInterval(()=>{
       const pending=guestReportedMs;guestReportedMs=0;
       trackGuestAccess('progress',pending).then(d=>{
         if(!d||access.loggedIn)return;
-        if(d.blocked&&!d.converted){guestShowMandatory();return}
+        if(d.blocked&&!d.converted){guestLastShownStage=3;guestShowMandatory();return}
         const stage=d.stage||0;
         if(stage>guestLastShownStage&&!guestGateBusy){
+          // Latch the stage synchronously: the gate below re-reads it to decide
+          // between the dismissible popup (30s/60s) and the mandatory screen (90s).
+          guestLastShownStage=Math.max(guestLastShownStage,Math.min(3,stage));
           // Navigating while backgrounded kills playback with no explanation;
           // hand over to the sign-in step when they come back.
           if(document.hidden){pendingGate=true;guestGateLocked=true}
@@ -1098,13 +1178,15 @@ setInterval(()=>{
         }
       });
     }
-    // Local mirror at each 30s boundary (covers slow networks): the server
+    // Local mirror of the 30s boundaries (covers slow networks): the server
     // record is re-checked by guestGateReached() before any popup shows.
+    // Only armed once the server state has been seeded, so the first tick
+    // after a refresh can never fire a popup the guest already answered.
     const localStage=Math.floor(listenedSeconds/30);
-    if(localStage>guestLastShownStage&&listenedSeconds%30===0&&!guestGateBusy){
+    if(guestSeeded&&localStage>guestLastShownStage&&!guestGateBusy){
       // Advance synchronously: while paused at this exact boundary the tick
       // must never re-fire the gate on the next second.
-      guestLastShownStage=localStage;
+      guestLastShownStage=Math.min(3,localStage);
       if(document.hidden){pendingGate=true;guestGateLocked=true}
       else guestGateReached();
     }
@@ -1562,7 +1644,7 @@ let reconnectAttempts=0,reconnectTimer=null,pendingReconnect=false;
    nudge can fix the stall — otherwise only a rebuild will. */
 function mediaAlive(item){
   if(!item||audio.ended)return false;
-  if(!activeStreamUrl||activeStreamUrl!==item.streamUrl)return false;
+  if(!activeStreamUrl||activeStreamUrl!==guestMediaUrl(item.streamUrl))return false;
   if(!(audio.currentSrc||audio.src))return false;
   /* Only demand an hls.js handle when hls.js is what is driving the element.
      Chrome plays HLS natively, so hls is legitimately null there - treating
@@ -2547,6 +2629,9 @@ async function boot(){
     if(!guestLoginSynced){guestLoginSynced=true;trackGuestAccess('login')}
     guestResumeAfterLogin();
   }else{
+    /* Safety net: if the status call never settles the local mirror still has
+       to arm, otherwise a guest on a flaky network would never see the gate. */
+    setTimeout(()=>{guestSeeded=true},4000);
     fetchGuestAccess().then(d=>{
       if(d&&d.ok){
         guestLastShownStage=d.stage||0;
@@ -2583,18 +2668,25 @@ window.addEventListener('pageshow',()=>{
   try{pendingSignIn=sessionStorage.getItem('tamilai_guest_signin_pending')==='1';if(pendingSignIn)sessionStorage.removeItem('tamilai_guest_signin_pending')}catch{}
   if(access.loggedIn||access.admin){
     guestResumeAfterLogin();
-  }else{
-    // Always re-sync with the server on restore (bfcache/back-button safe):
-    // blocked guests get the mandatory login again — exactly once, never in
-    // a loop; other guests just re-seed their shown stage so no popup can
-    // instant-refire (e.g. after returning from the sign-in page unsigned).
-    fetchGuestAccess().then(d=>{
-      if(d){
-        guestLastShownStage=d.stage||0;
-        if(d.blocked&&!d.converted){guestGateLocked=true;guestShowMandatory()}
-      }
-    });
+    return;
   }
+  // Always re-sync with the server on restore (bfcache/back-button safe):
+  // blocked guests get the mandatory login again — exactly once, never in
+  // a loop; other guests just re-seed their shown stage so no popup can
+  // instant-refire (e.g. after returning from the sign-in page unsigned).
+  fetchGuestAccess().then(d=>{
+    if(d){
+      guestLastShownStage=d.stage||0;
+      if(d.blocked&&!d.converted){guestGateLocked=true;guestShowMandatory();return}
+    }
+    /* Backed out of the sign-in page without signing in and still under the
+       limit: put the same song back on instead of reopening the popup they
+       just left. The next 30s boundary raises the next one. */
+    if(pendingSignIn&&!guestGateLocked&&state.currentId&&audio.paused&&!audio.ended){
+      gatePausedItemId=null;clearGateResume();userPaused=false;
+      const p=audio.play();if(p&&p.catch)p.catch(()=>{})
+    }
+  });
 });
 window.addEventListener('storage',e=>{if(e.key==='adminSession'||e.key==='tamilAIStream_user')refreshAdminUnlock()});
 /* The service worker is what actually makes a second visit instant: it keeps a
