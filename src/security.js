@@ -626,22 +626,66 @@ async function recordEvent(env, state, log, ev) {
  */
 export async function securityGate(request, env, url, ctx) {
   try {
-    if (!env.MEDIA_BUCKET || !url.pathname.startsWith('/api/')) return null;
+    if (!env.MEDIA_BUCKET) return null;
     const now = Date.now();
     const cls = classifyRequest(request);
     const ip = cls.ip;
     if (ip === 'unknown') return null;
 
-    const [stateRaw, logRaw] = await Promise.all([
-      readJSON(env, STATE_KEY, null),
-      readJSON(env, LOG_KEY, null),
-    ]);
-    const state = ensureState(stateRaw);
-    const log = ensureLog(logRaw);
-    const row = ipRow(state, ip, cls, now);
-    row.requests++;
+    const isApiPath = url.pathname.startsWith('/api/');
     const category = categoryOf(url.pathname);
     const scope = scopeOf(url.pathname);
+
+    // Page/asset requests only need the blocklist state (one R2 read); the
+    // event log is loaded lazily, only when a block actually fires. API
+    // requests keep the full state+log pipeline below, unchanged.
+    const state = ensureState(await readJSON(env, STATE_KEY, null));
+    const row = ipRow(state, ip, cls, now);
+    let log = null;
+
+    if (!isApiPath) {
+      // Website/page surfaces (homepage, HTML pages, static assets): enforce
+      // ONLY the hard blocklist for this scope. A website-scope block must
+      // actually stop the website itself from loading (previously the gate
+      // skipped every non-/api/ path, so a blocked IP could still browse).
+      // Non-blocked traffic passes through with zero bookkeeping writes, so
+      // normal browsing/playback is untouched. Builder surfaces stay
+      // reachable from a website-blocked IP so the admin can unblock it.
+      if (!(isScopedBlocked(row, scope) && !isScopedWhitelisted(row, scope))) return null;
+      log = ensureLog(await readJSON(env, LOG_KEY, null));
+      const safePath0 = url.pathname.slice(0, 200);
+      const sourceKind0 = sourceKindFor(cls.botClass, cls.botLabel);
+      const ev0 = {
+        ts: now, ip, country: cls.country, asn: cls.asn, ray: cls.ray,
+        ua: cls.ua, botClass: cls.botClass, botLabel: cls.botLabel,
+        sourceKind: sourceKind0, sourceLabel: sourceLabelFor(sourceKind0, cls.botLabel),
+        botScore: cls.botScore, path: safePath0,
+        method: request.method, category, scope,
+        searches: [],
+        level: 'critical',
+        reason: row.blockReason || ('IP blocklisted for ' + scope + ' scope by administrator or auto-block'),
+        action: 'blocked',
+      };
+      await recordEvent(env, state, log, ev0);
+      recordScopedActivity(state, scope, ip, now, category, 'blocked', cls.botClass, 0);
+      recordAiBotActivity(state, cls, scope, now, safePath0, category, [], 'blocked', ev0.reason);
+      if (scope === 'builder') row.builderEvents = (row.builderEvents || 0) + 1;
+      else row.websiteEvents = (row.websiteEvents || 0) + 1;
+      syncLegacyScopeFlags(row);
+      syncAiBotBlocks(state, row);
+      row.lastCategory = category;
+      row.lastSeen = now;
+      state.updatedAt = now;
+      const writes0 = [writeJSON(env, STATE_KEY, state), writeJSON(env, LOG_KEY, log)];
+      if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.all(writes0)); else await Promise.all(writes0);
+      return new Response(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Access denied</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#100d14;color:#f5ece8;font-family:system-ui,sans-serif;text-align:center;padding:24px"><div><h1 style="font-size:22px;margin:0 0 8px">Access denied</h1><p style="margin:0;opacity:.75">This IP address is blocked for this part of the website.</p></div></body></html>',
+        { status: 403, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } },
+      );
+    }
+
+    log = ensureLog(await readJSON(env, LOG_KEY, null));
+    row.requests++;
     row.lastCategory = category;
     if (scope === 'builder') { row.builderRequests = (row.builderRequests || 0) + 1; row.builderLastSeen = now; }
     else { row.websiteRequests = (row.websiteRequests || 0) + 1; row.websiteLastSeen = now; }
