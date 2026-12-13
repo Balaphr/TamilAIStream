@@ -907,6 +907,22 @@ export async function handleSecurityDashboardGet(env, url) {
     const requestedScope = (params.get('scope') || 'all').toLowerCase();
     const scope = ['website', 'builder'].includes(requestedScope) ? requestedScope : 'all';
     const limit = Math.min(500, Math.max(1, Number(params.get('limit')) || 100));
+    const offset = Math.max(0, Math.min(100000, Number(params.get('offset')) || 0));
+    // Optional date window (YYYY-MM-DD or epoch ms). A date-only `to` is
+    // inclusive of that whole day; a date-only `from` starts at its midnight.
+    const parseDateParam = (raw, isEnd) => {
+      if (!raw) return null;
+      const text = String(raw).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+        const ms = Date.parse(text + 'T00:00:00Z');
+        if (!Number.isFinite(ms)) return null;
+        return isEnd ? ms + 86399999 : ms;
+      }
+      const ms = Number(text);
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    };
+    const fromTs = parseDateParam(params.get('from'), false);
+    const toTs = parseDateParam(params.get('to'), true);
 
     const [stateRaw, logRaw] = await Promise.all([
       readJSON(env, STATE_KEY, null),
@@ -930,6 +946,8 @@ export async function handleSecurityDashboardGet(env, url) {
     });
     const scopes = ensureScopeStats(state);
     if (scope !== 'all') events = events.filter(e => matchesScopeFilter(e, scope, scopes));
+    if (fromTs !== null) events = events.filter(e => (e.ts || 0) >= fromTs);
+    if (toTs !== null) events = events.filter(e => (e.ts || 0) <= toTs);
 
     const ips = Object.values(state.ips)
       .map(r => {
@@ -1022,14 +1040,16 @@ export async function handleSecurityDashboardGet(env, url) {
         website: scopeSummary(state, 'website', ips),
         builder: scopeSummary(state, 'builder', ips),
       },
-      events: events.slice(0, limit),
+      events: events.slice(offset, offset + limit),
       eventsTotal: events.length,
+      eventsOffset: offset,
+      eventsLimit: limit,
       ips,
       websiteIps: ips.filter(r => r.websiteRequests > 0 || matchesAllowedScopeIp(r, 'website', scopes)),
       builderIps: ips.filter(r => r.builderRequests > 0 || matchesAllowedScopeIp(r, 'builder', scopes)),
       aiBots,
       aiBlocked,
-      filters: { q, level, action, category, source, scope, limit },
+      filters: { q, level, action, category, source, scope, limit, offset, from: params.get('from') || '', to: params.get('to') || '' },
     });
   } catch (e) {
     return json({ error: e.message || 'Could not load security dashboard.' }, 500);

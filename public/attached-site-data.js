@@ -60,7 +60,10 @@
             coverUrl: firstValue(item, ['coverUrl', 'thumbnail', 'albumCover', 'imageUrl', 'image']) || FALLBACK_COVER,
             featured: isFeatured,
             featuredRank: Number.isFinite(featureRank) ? featureRank : index,
-            inSection: item.inSection === true || Boolean(item.sectionId),
+            libraryCategory: firstValue(item, ['libraryCategory']) || (mediaType === 'song' ? 'song' : 'fm'),
+            parentMovieId: firstValue(item, ['parentMovieId']),
+            publishDestination: firstValue(item, ['publishDestination']),
+            inSection: item.inSection === true || Boolean(item.sectionId) || String(item.publishDestination || '').startsWith('movie:'),
             lyrics: typeof item.lyrics === 'string' ? item.lyrics : (Array.isArray(item.lyrics) ? item.lyrics.join('\n') : '')
         };
     }

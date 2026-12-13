@@ -294,7 +294,10 @@ function featuredSection(){
 function queryItems(){
  let all=site.items;
  if(state.view==='radio') all=all.filter(x=>x.mediaType==='radio');
- if(state.view==='songs') all=all.filter(x=>x.mediaType==='song');
+ // Movie-collection songs appear only inside their movie — never in the
+ // general Songs listing (backend marks them inSection + destination).
+ if(state.view==='songs'&&!state.query) all=all.filter(x=>x.mediaType==='song'&&x.libraryCategory!=='movie'&&!String(x.publishDestination||'').startsWith('movie:'));
+ else if(state.view==='songs') all=all.filter(x=>x.mediaType==='song');
  if(state.view==='favorites') all=all.filter(x=>favorites.has(x.id));
  if(state.view==='discover'&&!state.query) all=all.filter(x=>x.mediaType==='radio');
  if(state.category!=='All') all=all.filter(x=>state.category==='Devotional'?x.category.startsWith('Devotional'):x.category===state.category);

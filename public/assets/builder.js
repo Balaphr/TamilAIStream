@@ -36,13 +36,23 @@ function applyBrand(s){
 function showAuth(configured=true){$('#startup').hidden=true;$('#studio-view').hidden=true;$('#auth-view').hidden=false;$('#setup-alert').hidden=configured;$('#login-form').hidden=!configured}
 function showStudio(){$('#startup').hidden=true;$('#auth-view').hidden=true;$('#studio-view').hidden=false;$('#user-name').textContent=username+(roleLabel?` · ${roleLabel}`:'');renderAll();setTab(currentTab);updateTrashBadge()}
 async function boot(){
- let savedTab=null;
- try{savedTab=localStorage.getItem('tamilai-tab')}catch{}
- if(typeof savedTab==='string'&&['overview','library','design','listeners','help','trash','settings','preferences','publish'].includes(savedTab))currentTab=savedTab;
+ // Route precedence on refresh/direct-link: URL hash first, then the last
+ // visited tab, then Overview. (The old list omitted 'security' entirely,
+ // which is why refreshing from Security landed back on Home.)
+ const bootRoute=parseBuilderRoute();
+ if(bootRoute)currentTab=bootRoute.tab;
+ else{
+  let savedTab=null;
+  try{savedTab=localStorage.getItem('tamilai-tab')}catch{}
+  if(typeof savedTab==='string'&&BUILDER_TABS.includes(savedTab))currentTab=savedTab;
+ }
  try{
   const [session,publicData]=await Promise.all([api('/api/admin/session'),api('/api/site')]);applyBrand(publicData.settings);
   if(!session.authenticated){showAuth(session.configured);return}
-  csrf=session.csrf;username=session.username;applySession(session);await loadDraft();showStudio();refreshBadges();
+  csrf=session.csrf;username=session.username;applySession(session);await loadDraft();
+  if(bootRoute)applyRouteParams(bootRoute);
+  showStudio();refreshBadges();
+  if(bootRoute)restoreBuilderScroll();
  }catch(e){$('#startup').innerHTML='<span>Could not open the studio. Check your connection and refresh.</span>'}
 }
 async function loadDraft(){
@@ -138,14 +148,117 @@ function libraryItems(){
  if(f==='enabled')list=list.filter(x=>x.enabled);else if(f==='hidden')list=list.filter(x=>!x.enabled);else if(f==='needs-url')list=list.filter(x=>!x.streamUrl);else if(f==='featured')list=list.filter(x=>x.featured);else if(f==='radio'||f==='song')list=list.filter(x=>x.mediaType===f);
  if(q)list=list.filter(x=>`${x.name} ${x.category} ${x.description} ${x.id} ${x.sourceId}`.toLocaleLowerCase().includes(q));return list;
 }
+/* ---------- Library folders (Movies / FM / Songs / Recordings) ----------
+   Canonical fields mirror the server: libraryCategory, parentMovieId,
+   publishDestination. Client normalization keeps the UI consistent before
+   publish; the Worker re-derives and enforces at publish time. */
+function itemLibraryCategory(item){
+ if(item.libraryCategory&&['movie','fm','song','recording'].includes(item.libraryCategory))return item.libraryCategory;
+ if(item.mediaType!=='song')return 'fm';
+ const dest=String(item.publishDestination||'');
+ if(dest.startsWith('movie:'))return 'movie';
+ if(dest==='recordings')return 'recording';
+ if(item.parentMovieId)return 'movie';
+ const inMovie=(draft.movies||[]).some(m=>(m.itemIds||[]).map(String).includes(String(item.id)));
+ if(inMovie)return 'movie';
+ if(/recording/i.test(item.category||''))return 'recording';
+ return 'song';
+}
+function itemDestination(item){
+ const dest=String(item.publishDestination||'');
+ if(dest)return dest;
+ const cat=itemLibraryCategory(item);
+ if(cat==='movie'){const mid=item.parentMovieId||(draft.movies||[]).find(m=>(m.itemIds||[]).map(String).includes(String(item.id)))?.id||'';return mid?'movie:'+mid:'songs'}
+ if(cat==='fm')return 'fm';
+ if(cat==='recording')return 'recordings';
+ if(item.sectionId)return 'section:'+item.sectionId;
+ return 'songs';
+}
+function applyDestinationToItem(item,destination){
+ const dest=String(destination||'songs');
+ item.publishDestination=dest;
+ if(dest.startsWith('movie:')){
+   item.libraryCategory='movie';item.parentMovieId=dest.slice(6);
+   const movie=(draft.movies||[]).find(m=>String(m.id)===item.parentMovieId);
+   if(movie)item.movie=movie.title;
+   delete item.sectionId;
+ }else if(dest.startsWith('section:')){
+   item.libraryCategory=item.mediaType==='song'?(item.libraryCategory==='recording'?'recording':'song'):'fm';
+   item.parentMovieId='';item.sectionId=dest.slice(8);
+ }else if(dest==='fm'){
+   item.libraryCategory='fm';item.parentMovieId='';delete item.sectionId;
+ }else{
+   item.libraryCategory=dest==='recordings'?'recording':'song';item.parentMovieId='';delete item.sectionId;
+ }
+ return item;
+}
+function syncMembershipsFromItems(){
+ if(!draft)return;
+ const items=draft.items||[];
+ if(!Array.isArray(draft.movies))draft.movies=[];
+ if(!Array.isArray(draft.customSections))draft.customSections=[];
+ for(const m of draft.movies){
+   m.itemIds=items.filter(x=>itemDestination(x)==='movie:'+m.id).map(x=>String(x.id));
+ }
+ for(const s of draft.customSections){
+   s.itemIds=items.filter(x=>itemDestination(x)==='section:'+s.id||String(x.sectionId||'')===String(s.id)).map(x=>String(x.id));
+ }
+}
+const LIBRARY_FOLDER_DEFAULTS={movies:true,fm:true,songs:true,recordings:true};
+let libraryFolderState={movieOpen:{}};
+function libraryFolderOpen(key){
+ if(libraryFolderState.movieOpen[key]!==undefined)return libraryFolderState.movieOpen[key];
+ return LIBRARY_FOLDER_DEFAULTS[key]!==false;
+}
+function libraryMovieFolderKey(id){return 'movie:'+id}
+function libraryRowHtml(x){
+ return `<tr><td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(x.name)}</b><small>${esc(x.sourceId?'APP ID '+x.sourceId:'CUSTOM ITEM')} ${x.featured?' · FEATURED':''}</small></div></div></td><td>${esc(x.category)}</td><td><div>${x.mediaType==='song'?'Song / recording':'Live radio'}</div><div style="margin-top:6px">${sourceTag(x)}</div></td><td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td><td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(x.name)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(x.name)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(x.name)}">${icon('trash')}</button></div></td></tr>`;
+}
+function libraryFolderTable(title,subtitle,items,actionsHtml,open){
+ const rows=items.length?items.map(libraryRowHtml).join(''):'<tr><td colspan="5" style="padding:22px;text-align:center;color:#a69aa4">No matching items in this folder.</td></tr>';
+ return `<details class="library-panel" data-library-folder ${open?'open':''} style="margin-top:14px">
+   <summary class="panel-top" style="cursor:pointer;list-style:none"><div><h2>${esc(title)}</h2><p>${subtitle}</p></div><span class="pill">${items.length} items</span></summary>
+   <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px">${actionsHtml||''}</div>
+   <div class="table-scroll"><table><thead><tr><th>ITEM</th><th>CATEGORY</th><th>TYPE / SOURCE</th><th>VISIBILITY</th><th>ACTIONS</th></tr></thead><tbody>${rows}</tbody></table></div>
+ </details>`;
+}
+function libraryMovieFolderHtml(movie,all){
+ const items=all.filter(x=>itemDestination(x)==='movie:'+movie.id);
+ const open=libraryFolderOpen(libraryMovieFolderKey(movie.id));
+ const subtitle=`${esc([movie.year,movie.genre].filter(Boolean).join(' · ')||'Movie collection')} — songs here appear only inside this movie on the website.`;
+ return `<details class="library-panel" data-library-folder data-movie-folder="${esc(movie.id)}" ${open?'open':''} style="margin-top:14px;margin-left:18px">
+   <summary class="panel-top" style="cursor:pointer;list-style:none"><div style="display:flex;gap:10px;align-items:center"><img class="round-thumb" src="${esc(movie.coverUrl||fallback)}" alt="" loading="lazy"><div><h2>${esc(movie.title)}</h2><p>${subtitle}</p></div></div><span class="pill">${items.length} tracks</span></summary>
+   <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px"><button type="button" class="button button-primary compact" data-library-add-destination="movie:${esc(movie.id)}">Add song to ${esc(movie.title)}</button><button type="button" class="button button-outline compact" data-movie-edit="${esc(movie.id)}">Edit movie / thumbnail</button></div>
+   <div class="table-scroll"><table><thead><tr><th>ITEM</th><th>CATEGORY</th><th>TYPE / SOURCE</th><th>VISIBILITY</th><th>ACTIONS</th></tr></thead><tbody>${items.length?items.map(libraryRowHtml).join(''):'<tr><td colspan="5" style="padding:22px;text-align:center;color:#a69aa4">No songs in this movie yet.</td></tr>'}</tbody></table></div>
+ </details>`;
+}
 function renderLibrary(){
  if(!draft)return;const c=stats();
+ syncMembershipsFromItems();
  $('#library-summary').innerHTML=`<span class="summary-chip"><b>${c.total}</b> total items</span><span class="summary-chip"><b>${c.visible}</b> visible</span><span class="summary-chip warn"><b>${c.needs}</b> need a URL</span><span class="summary-chip"><b>${c.featured}</b> featured</span>`;
- const list=libraryItems(),pages=Math.max(1,Math.ceil(list.length/lib.size));lib.page=Math.min(lib.page,pages);
- const part=list.slice((lib.page-1)*lib.size,lib.page*lib.size);
- $('#library-body').innerHTML=part.length?part.map(x=>`<tr><td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(x.name)}</b><small>${esc(x.sourceId?'APP ID '+x.sourceId:'CUSTOM ITEM')} ${x.featured?' · FEATURED':''}</small></div></div></td><td>${esc(x.category)}</td><td><div>${x.mediaType==='song'?'Song / recording':'Live radio'}</div><div style="margin-top:6px">${sourceTag(x)}</div></td><td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td><td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(x.name)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(x.name)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(x.name)}">${icon('trash')}</button></div></td></tr>`).join(''):'<tr><td colspan="5" style="padding:28px;text-align:center;color:#a69aa4">No matching items found.</td></tr>';
- $('#library-pagination').innerHTML=`<span>${list.length?((lib.page-1)*lib.size+1):0}–${Math.min(lib.page*lib.size,list.length)} of ${list.length} items</span><div class="pagination-buttons"><button data-page="prev" ${lib.page<=1?'disabled':''}>← Previous</button><span>${lib.page} / ${pages}</span><button data-page="next" ${lib.page>=pages?'disabled':''}>Next →</button></div>`;
- bindImages($('#library-body'));$('#sidebar-count').textContent=c.total;
+ const all=libraryItems();
+ const movies=(draft.movies||[]).slice().sort((a,b)=>(a.rank??100)-(b.rank??100));
+ const filtering=lib.query.trim()!==''||lib.filter!=='all';
+ const movieSections=movies.map(m=>libraryMovieFolderHtml(m,all)).join('');
+ const fmItems=all.filter(x=>itemLibraryCategory(x)==='fm');
+ const songItems=all.filter(x=>itemLibraryCategory(x)==='song');
+ const recordingItems=all.filter(x=>itemLibraryCategory(x)==='recording');
+ const moviesFolder=`<details class="library-panel" data-library-folder ${libraryFolderOpen('movies')?'open':''} style="margin-top:14px">
+   <summary class="panel-top" style="cursor:pointer;list-style:none"><div><h2>Movies</h2><p>One folder per movie. Songs stored here publish only inside that movie collection — never under general Songs or Recordings.</p></div><span class="pill">${movies.length} movies</span></summary>
+   <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 6px"><button type="button" class="button button-outline compact" id="library-add-movie">Add movie</button></div>
+   ${movieSections||'<p class="empty-note" style="margin:10px 0">No movies yet. Add a movie, then upload its songs into that folder.</p>'}
+ </details>`;
+ const host=$('#library-folders')||$('#library-body')?.closest('.library-panel');
+ const html=`${moviesFolder}
+   ${libraryFolderTable('FM','Live radio stations. These publish to the website FM section only.',fmItems,'<button type="button" class="button button-primary compact" data-library-add-destination="fm">Add FM station</button>',libraryFolderOpen('fm'))}
+   ${libraryFolderTable('Songs','General songs. These publish to the website Songs section only (unless a homepage row is selected).',songItems,'<button type="button" class="button button-primary compact" data-library-add-destination="songs">Add song</button>',libraryFolderOpen('songs'))}
+   ${libraryFolderTable('Recordings','Recordings publish to the website Recordings destination only.',recordingItems,'<button type="button" class="button button-outline compact" data-library-add-destination="recordings">Add recording</button>',libraryFolderOpen('recordings'))}`;
+ if(host){
+   if(host.id==='library-folders')host.innerHTML=html;
+   else{const wrap=document.createElement('div');wrap.id='library-folders';wrap.innerHTML=html;host.replaceWith(wrap)}
+ }
+ const pag=$('#library-pagination');if(pag)pag.innerHTML=`<span>${all.length} matching items across folders${filtering?' (search/filter active)':''}</span>`;
+ bindImages($('#library-folders'));$('#sidebar-count').textContent=c.total;
 }
 async function updateTrashBadge(){
  const badge=$('#trash-badge');if(!badge||!csrf)return;
@@ -194,10 +307,10 @@ async function renderTrash(){
   host.innerHTML=`${builderTable}${ownTrashError?`<p class="form-error" role="alert">Could not load Own Storage Trash: ${esc(ownTrashError)}</p>`:''}${ownTable}`;
  }catch(err){host.innerHTML=`<p class="form-error" role="alert">${esc(err.message)}</p>`}
 }
-$('#library-search').addEventListener('input',e=>{lib.query=e.target.value;lib.page=1;renderLibrary()});
-$('#library-filter').addEventListener('change',e=>{lib.filter=e.target.value;lib.page=1;renderLibrary()});
+$('#library-search').addEventListener('input',e=>{lib.query=e.target.value;lib.page=1;renderLibrary();writeBuilderRoute('library')});
+$('#library-filter').addEventListener('change',e=>{lib.filter=e.target.value;lib.page=1;renderLibrary();writeBuilderRoute('library')});
 function uuid(){return 'item-'+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12))}
-function editItem(id,defaultType='radio'){
+function editItem(id,defaultType='radio',presetDestination=''){
  const x=id?draft.items.find(a=>a.id===id):null;editId=x?.id||null;
  $('#item-dialog-title').textContent=x?`Edit ${x.mediaType==='song'?'song':'station'}`:defaultType==='song'?'Add a song':'Add to your library';
  $('#item-name-label').textContent=x?.mediaType==='song'||defaultType==='song'?'Song title':'Name';
@@ -221,7 +334,7 @@ function editItem(id,defaultType='radio'){
  bulkQueue=[];bulkBatchId=0;renderBulkQueue();
  document.getElementById('item-zip-upload').value='';document.getElementById('item-audio-multi-upload').value='';document.getElementById('item-batch-cover-upload').value='';
  document.getElementById('item-batch-cover').value='';
- fillPublishLocation(x);
+ fillPublishLocation(x,presetDestination);
  $('#item-audio-upload').value='';$('#item-cover-upload').value='';noError($('#item-error'));bindImages($('#item-dialog'));$('#item-dialog').showModal();
 }
 $('#add-item').addEventListener('click',()=>editItem(null));
@@ -279,29 +392,23 @@ $('#item-form').addEventListener('submit',async e=>{
  const rank=Number($('#item-rank').value);if(!Number.isInteger(rank)||rank<0||rank>9999){error(err,'Featured order must be a whole number from 0 to 9999.');return}
  const item={id:old?.id||uuid(),sourceId:old?.sourceId||'',name:$('#item-name').value.trim(),category:$('#item-category').value.trim(),description:$('#item-description').value.trim(),streamUrl:url,originalUrl:old?.originalUrl||'',coverUrl:cover,audioStorageProvider:audioStorage.provider,audioObjectId:audioStorage.objectId,coverStorageProvider:coverStorage.provider,coverObjectId:coverStorage.objectId,lyrics:$('#item-lyrics').value.slice(0,5000),mediaType,format:$('#item-format').value,enabled,featured:$('#item-featured').checked,featuredRank:rank,testStatus:old&&old.streamUrl===url?old.testStatus:url?'admin-added':'needs-url',sourceNote:old?.sourceNote||'Added by the administrator; not independently tested.',...songMetadata};
  if(!item.name||!item.category){error(err,'Name and category are required.');return}
- const publishLoc=readPublishLocation();
- const sectionId=$('#item-section').value||'';
- if(sectionId)item.sectionId=sectionId;else delete item.sectionId;
- // keep the chosen homepage section's item list in sync with the library
- if(!Array.isArray(draft.customSections))draft.customSections=[];
- for(const sec of draft.customSections){
-   if(!Array.isArray(sec.itemIds))sec.itemIds=[];
-   const inside=sec.itemIds.includes(item.id);
-   if(sec.id===sectionId&&!inside)sec.itemIds.push(item.id);
-   if(sec.id!==sectionId&&inside)sec.itemIds=sec.itemIds.filter(id=>id!==item.id);
- }
- // Website Publish Location -> movie collection membership (move, never duplicate)
- if(publishLoc.movieId){
-   if(!Array.isArray(draft.movies))draft.movies=[];
-   for(const m of draft.movies){if(!Array.isArray(m.itemIds))m.itemIds=[];const inside=m.itemIds.includes(item.id);if(m.id===publishLoc.movieId&&!inside)m.itemIds.push(item.id);if(m.id!==publishLoc.movieId&&inside)m.itemIds=m.itemIds.filter(id=>id!==item.id)}
- }
- else if(Array.isArray(draft.movies)){
-   for(const m of draft.movies){if(Array.isArray(m.itemIds)&&m.itemIds.includes(item.id))m.itemIds=m.itemIds.filter(id=>id!==item.id)}
+ // Mandatory Website Display Location (exact destination, clamped to type).
+ // New items must choose one; edits fall back to the item's existing home.
+ const destSel=$('#item-publish-location')?.value||'';
+ if(!old&&!destSel){error(err,'Choose a Website Display Location (a movie folder, FM, Songs, Recordings, or a homepage row).');return}
+ const destination=destSel||itemDestination(old||item);
+ if(old&&!destSel&&old.publishDestination)item.publishDestination=old.publishDestination;
+ applyDestinationToItem(item,destination);
+ if(item.mediaType==='song'&&item.libraryCategory==='movie'){
+   const movie=(draft.movies||[]).find(m=>String(m.id)===item.parentMovieId);
+   if(movie&&!songMetadata.movie)songMetadata.movie=movie.title;
+   item.movie=songMetadata.movie||movie?.title||item.movie||'';
  }
  const destPathVal=document.getElementById('item-storage-path')?.value.trim()||'';
  if(destPathVal)item.storagePath=sanitizeStoragePath(destPathVal,item.audioStorageProvider==='own'?'songs':'audio');
  else delete item.storagePath;
  if(old)draft.items[draft.items.findIndex(x=>x.id===old.id)]=item;else draft.items.unshift(item);
+ syncMembershipsFromItems();
  markDirty();const button=$('#item-save');button.disabled=true;
  const ok=await saveDraft();button.disabled=false;
  if(ok){
@@ -558,31 +665,48 @@ function selectedStorageProvider(){
  const orig=document.getElementById('item-storage-provider');
  return dest?.value||orig?.value||'';
 }
-function fillPublishLocation(item){
+function fillPublishLocation(item,presetDestination=''){
  const sel=document.getElementById('item-publish-location');
  if(!sel)return;
  const sections=(draft.customSections||[]).slice().sort((a,b)=>(a.rank??100)-(b.rank??100));
  const movies=(draft.movies||[]).slice().sort((a,b)=>(a.rank??100)-(b.rank??100));
- let current='automatic';
- if(item){
-  const inMovie=movies.find(m=>(m.itemIds||[]).includes(item.id));
-  if(inMovie)current='movie:'+inMovie.id;
-  else if(item.sectionId)current='section:'+item.sectionId;
- }
- sel.innerHTML='<option value="automatic">Automatic — Radio / Songs grid</option>'
-  +sections.map(s=>`<option value="section:${esc(s.id)}">${esc(s.title)} (homepage section)</option>`).join('')
-  +movies.map(m=>`<option value="movie:${esc(m.id)}">${esc(m.title)} (movie collection)</option>`).join('');
+ const isSongType=$('#item-type')?.value==='song';
+ let current='';
+ if(item)current=itemDestination(item);
+ else if(presetDestination)current=presetDestination;
+ // Mandatory exact destination — no "automatic" escape hatch for new items.
+ sel.innerHTML='<option value="">Choose where this appears on the website…</option>'
+  +(movies.length?'<optgroup label="Movies">'+movies.map(m=>`<option value="movie:${esc(m.id)}">Movies → ${esc(m.title)}</option>`).join('')+'</optgroup>':'')
+  +'<optgroup label="Library">'
+  +'<option value="fm">FM</option>'
+  +'<option value="songs">Songs</option>'
+  +'<option value="recordings">Recordings</option>'
+  +'</optgroup>'
+  +(sections.length?'<optgroup label="Homepage rows">'+sections.map(s=>`<option value="section:${esc(s.id)}">Homepage row → ${esc(s.title)}</option>`).join('')+'</optgroup>':'');
+ // Clamp type-incompatible preselections (radio can't be a movie/song dest).
+ if(current==='fm'&&isSongType)current='';
+ if(current&&current!=='fm'&&!isSongType)current='fm';
+ if(current&&![...sel.options].some(o=>o.value===current))current='';
  sel.value=current;
- if(item&&item.sectionId){const s=document.getElementById('item-section');if(s)s.value=item.sectionId}
+ const s2=document.getElementById('item-section');if(s2)s2.value=current.startsWith('section:')?current.slice(8):'';
 }
 function readPublishLocation(){
  const sel=document.getElementById('item-publish-location');
- const val=sel?sel.value:'automatic';
+ const val=sel?sel.value:'';
  const sectionSel=document.getElementById('item-section');
- if(val.startsWith('section:')){const id=val.slice(8);if(sectionSel)sectionSel.value=id;return{sectionId:id,movieId:''}}
- if(val.startsWith('movie:')){if(sectionSel)sectionSel.value='';return{sectionId:'',movieId:val.slice(6)}}
+ if(val.startsWith('section:')){const id=val.slice(8);if(sectionSel)sectionSel.value=id;return{sectionId:id,movieId:'',destination:val}}
+ if(val.startsWith('movie:')){if(sectionSel)sectionSel.value='';return{sectionId:'',movieId:val.slice(6),destination:val}}
  if(sectionSel)sectionSel.value='';
- return{sectionId:'',movieId:''};
+ return{sectionId:'',movieId:'',destination:val};
+}
+function effectiveDestinationFor(item){
+ // Clamp the selected destination to the item type (radio => fm only).
+ const sel=document.getElementById('item-publish-location');
+ let dest=sel?sel.value:'';
+ const isSong=item.mediaType==='song';
+ if(!isSong)return 'fm';
+ if(dest==='fm'||!dest)return 'songs';
+ return dest;
 }
 async function addFilesToBulkQueue(fileList,sourceLabel){
  const provider=selectedStorageProvider();
@@ -680,6 +804,8 @@ async function saveBulkQueue({publish:doPublish=false,err}={}){ /* bulk-save */
  const destPath=sanitizeStoragePath(document.getElementById('item-storage-path')?.value||'',provider==='own'?'songs':'audio');
  const batchCover=document.getElementById('item-batch-cover')?.value.trim()||'';
  const loc=readPublishLocation();
+ const bulkDestination=loc.destination||'songs';
+ if(!loc.destination){error(err,'Choose a Website Display Location for the queued songs (a movie folder, Songs, Recordings, or a homepage row).');return false}
  let saved=0,updated=0;const failures=[];
  try{
   showUploadProgress('Uploading queued songs...');
@@ -696,17 +822,14 @@ async function saveBulkQueue({publish:doPublish=false,err}={}){ /* bulk-save */
     if(!existing&&out.objectId)existing=draft.items.find(x=>x.mediaType==='song'&&x.audioObjectId===out.objectId&&x.audioStorageProvider===provider)||null;
     if(!existing&&q.meta.existingMatches&&q.meta.existingMatches[0])existing=draft.items.find(x=>x.mediaType==='song'&&x.id===q.meta.existingMatches[0].id)||null;
     const item={...(existing||{}),id:existing?.id||uuid(),sourceId:existing?.sourceId||'',name:q.meta.title,category:q.meta.language||'Tamil',description:existing?.description||'',streamUrl:out.url,originalUrl:existing?.originalUrl||'',coverUrl,audioStorageProvider:provider,audioObjectId:out.objectId||out.key||'',coverStorageProvider:coverStorage.provider,coverObjectId:coverStorage.objectId,lyrics:existing?.lyrics||'',mediaType:'song',format:'direct',enabled:true,featured:existing?!!existing.featured:false,featuredRank:existing?.featuredRank??100,testStatus:'admin-added',sourceNote:'Added via AI bulk upload; metadata reviewed by admin.',artist:q.meta.artist,movie:q.meta.movie,director:q.meta.director||'',singer:q.meta.singer||'',language:q.meta.language||'Tamil',genre:q.meta.genre||'Love',year:q.meta.year?Number(q.meta.year):null,decade:existing?.decade||'',duration:q.meta.duration||'',storagePath:destPath,sourceHash:q.meta.hash||existing?.sourceHash||''};
-    if(loc.sectionId)item.sectionId=loc.sectionId;else delete item.sectionId;
-    if(!Array.isArray(draft.customSections))draft.customSections=[];
-    for(const sec of draft.customSections){if(!Array.isArray(sec.itemIds))sec.itemIds=[];const inside=sec.itemIds.includes(item.id);if(sec.id===loc.sectionId&&!inside)sec.itemIds.push(item.id);if(sec.id!==loc.sectionId&&inside)sec.itemIds=sec.itemIds.filter(id=>id!==item.id)}
-    if(!Array.isArray(draft.movies))draft.movies=[];
-    for(const m of draft.movies){if(!Array.isArray(m.itemIds))m.itemIds=[];const inside=m.itemIds.includes(item.id);if(m.id===loc.movieId&&!inside)m.itemIds.push(item.id);if(m.id!==loc.movieId&&inside)m.itemIds=m.itemIds.filter(id=>id!==item.id)}
+    applyDestinationToItem(item,bulkDestination);
     if(existing){draft.items[draft.items.findIndex(x=>x.id===existing.id)]=item;updated++}
     else{draft.items.unshift(item);saved++}
    }catch(ex){failures.push(ex.message||('Failed: '+q.file.name))}
   }
  }finally{hideUploadProgress()}
  if(!saved&&!updated){error(err,failures.join(' '));return false}
+ syncMembershipsFromItems();
  markDirty();
  const ok=await saveDraft(false);
  if(!ok){error(err,'Files were uploaded but the draft could not be saved. Your library is unchanged — try Save again.');return false}
@@ -841,7 +964,7 @@ document.addEventListener('click',async e=>{
  const ownPurgeAll=e.target.closest('#own-storage-trash-empty');if(ownPurgeAll){if(confirm('Permanently delete every file in Own Storage Trash, including files linked to Builder items? Those files cannot be restored.')){try{await api('/api/admin/own-storage/trash',{method:'DELETE'});await renderTrash();updateTrashBadge();notify('Own Storage Trash permanently deleted.')}catch(err){notify(err.message)}}return}
  const del=e.target.closest('[data-delete]');if(del){const x=draft.items.find(a=>a.id===del.dataset.delete);if(x&&confirm(`Move “${x.name}” to Trash? It will disappear from the live website immediately. Uploaded files will move to their provider's Trash and remain restorable until permanently deleted.`)){if(dirty&&!await saveDraft(false))return;try{const result=await api('/api/admin/trash',{method:'POST',body:{itemId:x.id}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();updateTrashBadge();if(currentTab==='trash')await renderTrash();notify(result.removedFromLive?'Moved to Trash and removed from the live website.':'Moved to Trash. Uploaded files are retained in provider Trash.')}catch(err){notify(err.message)}}return}
  const toggle=e.target.closest('[data-toggle]');if(toggle){const x=draft.items.find(a=>a.id===toggle.dataset.toggle);if(!x)return;if(!x.streamUrl){editItem(x.id);notify('Add a working URL before showing this item.');return}x.enabled=!x.enabled;markDirty();if(await saveDraft()){renderLibrary();renderOverview()}return}
- const page=e.target.closest('[data-page]');if(page){lib.page+=page.dataset.page==='next'?1:-1;renderLibrary()}
+ const page=e.target.closest('[data-page]');if(page){lib.page+=page.dataset.page==='next'?1:-1;renderLibrary();writeBuilderRoute('library')}
 });
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
 boot();
@@ -910,19 +1033,45 @@ function saveMovie(event){
   if(!Array.isArray(draft.movies))draft.movies=[];
   const i=draft.movies.findIndex(m=>m.id===row.id);
   if(i>=0)draft.movies[i]=row;else draft.movies.push(row);
-  markDirty();renderMovies();
+  // Keep item destinations in lockstep with the track pool: selected songs
+  // belong to this movie only; removed songs fall back to general Songs
+  // (unless they live in a homepage row); renames update member movie text.
+  for(const item of draft.items||[]){
+    const wasHere=String(item.parentMovieId||'')===String(row.id)||itemDestination(item)==='movie:'+row.id;
+    if(movieDraft.itemIds.has(item.id)){
+      applyDestinationToItem(item,'movie:'+row.id);
+      item.movie=title;
+    }else if(wasHere){
+      applyDestinationToItem(item,item.sectionId?'section:'+item.sectionId:'songs');
+    }
+  }
+  syncMembershipsFromItems();
+  markDirty();renderMovies();if(typeof renderLibrary==='function')renderLibrary();
   document.getElementById('movie-dialog').close();
   notify('Collection saved to draft. Publish to show it live.');
+}
+function detachMovieMembers(movieId){
+  for(const item of draft.items||[]){
+    if(String(item.parentMovieId||'')===String(movieId)||itemDestination(item)==='movie:'+movieId){
+      applyDestinationToItem(item,item.sectionId?'section:'+item.sectionId:'songs');
+    }
+  }
+  syncMembershipsFromItems();
 }
 function deleteMovie(){
   if(!movieDraft||!movieDraft.id)return;
   if(!confirm('Delete this collection? The stations and songs inside it stay in your library.'))return;
+  detachMovieMembers(movieDraft.id);
   draft.movies=(draft.movies||[]).filter(m=>m.id!==movieDraft.id);
-  markDirty();renderMovies();
+  markDirty();renderMovies();if(typeof renderLibrary==='function')renderLibrary();
   document.getElementById('movie-dialog').close();
-  notify('Collection deleted from the draft.');
+  notify('Collection deleted from the draft. Its songs moved to general Songs.');
 }
 document.addEventListener('click',e=>{
+  const addDest=e.target.closest('[data-library-add-destination]');
+  if(addDest){editItem(null,addDest.dataset.libraryAddDestination==='fm'?'radio':'song',addDest.dataset.libraryAddDestination);return}
+  const addMovie=e.target.closest('#library-add-movie');
+  if(addMovie){openMovieDialog(null);return}
   const add=e.target.closest('#movie-add');
   if(add){openMovieDialog(null);return}
   const edit=e.target.closest('[data-movie-edit]');
@@ -936,11 +1085,20 @@ document.addEventListener('click',e=>{
   const del=e.target.closest('[data-movie-delete]');
   if(del){
     const m=(draft.movies||[]).find(x=>x.id===del.dataset.movieDelete);
-    if(m&&confirm(`Delete “${m.title}”?`)){draft.movies=draft.movies.filter(x=>x.id!==m.id);markDirty();renderMovies();notify('Collection deleted from the draft.')}
+    if(m&&confirm(`Delete “${m.title}”?`)){detachMovieMembers(m.id);draft.movies=draft.movies.filter(x=>x.id!==m.id);markDirty();renderMovies();if(typeof renderLibrary==='function')renderLibrary();notify('Collection deleted from the draft. Its songs moved to general Songs.')}
   }
 });
 document.getElementById('movie-form')?.addEventListener('submit',saveMovie);
 document.getElementById('movie-delete')?.addEventListener('click',deleteMovie);
+document.addEventListener('toggle',e=>{
+  const folder=e.target.closest?.('[data-library-folder]');
+  if(!folder)return;
+  const movieId=folder.dataset.movieFolder;
+  const key=movieId?libraryMovieFolderKey(movieId):(folder.querySelector('h2')?.textContent||'').trim().toLowerCase();
+  const mapKey={movies:'movies',fm:'fm',songs:'songs',recordings:'recordings'}[key]||key;
+  libraryFolderState.movieOpen[mapKey]=folder.open;
+  if(currentTab==='library')writeBuilderRoute('library');
+},true);
 document.getElementById('movie-track-search')?.addEventListener('input',e=>moviePoolRender(e.target.value));
 document.getElementById('movie-track-pool')?.addEventListener('change',e=>{
   const box=e.target.closest('[data-pool-id]');if(!box||!movieDraft)return;
@@ -1134,9 +1292,94 @@ function applySession(session){
   const pub=[$('#publish-now'),$('#publish-main')];
   pub.forEach(b=>{if(b)b.hidden=!can('publish')});
 }
-function setTab(tab){
-  const allowed=['overview','library','design','listeners','security','help','trash','settings','preferences','publish'];
+/* ---------- URL routing: #/<tab>?<params> (refresh/Back/Forward safe) ---------- */
+const BUILDER_TABS=['overview','library','design','listeners','security','help','trash','settings','preferences','publish'];
+let routeWriteGuard=false;
+function parseBuilderRoute(){
+  const hash=String(location.hash||'');
+  const m=/^#\/([a-z]+)(?:\?(.*))?$/.exec(hash);
+  if(!m||!BUILDER_TABS.includes(m[1]))return null;
+  return{tab:m[1],params:new URLSearchParams(m[2]||'')};
+}
+function builderRouteFor(tab){
+  const params=new URLSearchParams();
+  const set=(k,v)=>{if(v!==''&&v!==null&&v!==undefined&&v!=='all')params.set(k,String(v))};
+  if(tab==='library'){set('q',lib.query);set('filter',lib.filter);if(lib.page>1)set('page',lib.page);const openFolders=Object.entries(libraryFolderState.movieOpen||{}).filter(([,v])=>v).map(([k])=>k);if(openFolders.length)set('libFolders',openFolders.join(','))}
+  else if(tab==='listeners'){for(const k of['from','to','uid','contentId','sid','type','q'])set(k,listenerFilters[k])}
+  else if(tab==='security'&&typeof securityFolders!=='undefined'){
+    const sf=securityFolders;
+    if(sf.mainOpen)params.set('secOpen','1');
+    for(const[scope,prefix]of[['website','w'],['builder','b']]){
+      const f=sf[scope];
+      if(f.open)params.set(prefix+'Open','1');
+      set(prefix+'Q',f.q);set(prefix+'Level',f.level);set(prefix+'Action',f.action);set(prefix+'Category',f.category);set(prefix+'Source',f.source);set(prefix+'From',f.from);set(prefix+'To',f.to);
+      if(f.page>1)params.set(prefix+'Page',f.page);
+    }
+  }
+  const qs=params.toString();
+  return '#/'+tab+(qs?'?'+qs:'');
+}
+function writeBuilderRoute(tab,{push=false}={}){
+  try{
+    const target=builderRouteFor(tab);
+    if(target===location.hash)return;
+    routeWriteGuard=true;
+    if(push)history.pushState({builderTab:tab},'',target);else history.replaceState({builderTab:tab},'',target);
+    setTimeout(()=>{routeWriteGuard=false},0);
+  }catch{}
+}
+function applyRouteParams(route){
+  if(!route)return;
+  const params=route.params;
+  const get=k=>params.get(k)||'';
+  if(route.tab==='library'){
+    lib.query=get('q');lib.filter=get('filter')||'all';lib.page=Math.max(1,Number(get('page'))||1);
+    // libFolders present => exactly those folders open; absent => defaults.
+    const foldersParam=get('libFolders');
+    if(foldersParam){
+      libraryFolderState={movieOpen:{movies:false,fm:false,songs:false,recordings:false}};
+      for(const key of foldersParam.split(',').map(s=>s.trim()).filter(Boolean))libraryFolderState.movieOpen[key]=true;
+    }else{
+      libraryFolderState={movieOpen:{movies:true,fm:true,songs:true,recordings:true}};
+    }
+    const qEl=$('#library-search'),fEl=$('#library-filter');
+    if(qEl)qEl.value=lib.query;if(fEl)fEl.value=lib.filter;
+  }else if(route.tab==='listeners'){
+    for(const k of['from','to','uid','contentId','sid','type','q'])listenerFilters[k]=get(k);
+  }else if(route.tab==='security'&&typeof securityFolders!=='undefined'){
+    securityFolders.mainOpen=get('secOpen')==='1';
+    for(const[scope,prefix]of[['website','w'],['builder','b']]){
+      const f=securityFolders[scope];
+      Object.assign(f,{open:get(prefix+'Open')==='1',q:get(prefix+'Q'),level:get(prefix+'Level'),action:get(prefix+'Action'),category:get(prefix+'Category'),source:get(prefix+'Source'),from:get(prefix+'From'),to:get(prefix+'To'),page:Math.max(1,Number(get(prefix+'Page'))||1)});
+    }
+  }
+}
+function builderScrollKey(){return location.hash||'#/overview'}
+function loadBuilderScrolls(){try{return JSON.parse(sessionStorage.getItem('tamilai-scrolls')||'{}')||{}}catch{return{}}}
+function saveBuilderScroll(){try{const map=loadBuilderScrolls();map[builderScrollKey()]=window.scrollY||0;sessionStorage.setItem('tamilai-scrolls',JSON.stringify(map))}catch{}}
+function restoreBuilderScroll(){
+  const y=loadBuilderScrolls()[builderScrollKey()]||0;
+  if(y>0){requestAnimationFrame(()=>window.scrollTo(0,y));setTimeout(()=>{if((window.scrollY||0)<y-4)window.scrollTo(0,y)},150)}
+}
+let builderScrollTimer=null;
+window.addEventListener('scroll',()=>{clearTimeout(builderScrollTimer);builderScrollTimer=setTimeout(saveBuilderScroll,250)},{passive:true});
+window.addEventListener('beforeunload',saveBuilderScroll);
+function handleBuilderRouteEvent(){
+  if(routeWriteGuard)return;
+  if(!draft)return;
+  const route=parseBuilderRoute();
+  if(!route)return;
+  saveBuilderScroll();
+  applyRouteParams(route);
+  setTab(route.tab,{push:false,restore:true});
+}
+window.addEventListener('popstate',handleBuilderRouteEvent);
+window.addEventListener('hashchange',handleBuilderRouteEvent);
+function setTab(tab,opts={}){
+  const allowed=BUILDER_TABS;
   if(!allowed.includes(tab))return;
+  const leaving=currentTab;
+  if(leaving&&leaving!==tab)saveBuilderScroll();
   currentTab=tab;
   try{localStorage.setItem('tamilai-tab',tab)}catch{}
   $$('.tab-view').forEach(x=>x.hidden=x.id!==`${tab}-view`);
@@ -1153,7 +1396,9 @@ function setTab(tab){
   if(tab==='settings')renderSettings();
   if(tab==='preferences')renderStudioSettings();
   draftState();
-  window.scrollTo({top:0,behavior:'smooth'});
+  if(opts.push!==false)writeBuilderRoute(tab,{push:true});
+  if(opts.restore)restoreBuilderScroll();
+  else window.scrollTo({top:0,behavior:'smooth'});
 }
 
 /* =========================================================================
@@ -1350,6 +1595,81 @@ function readSecurityFilters(){
   const read=id=>{const el=host.querySelector(`#${id}`);return el?el.value.trim():''};
   securityFilters.q=read('sf-q');securityFilters.level=read('sf-level');securityFilters.action=read('sf-action');securityFilters.category=read('sf-category');securityFilters.source=read('sf-source');securityFilters.scope=read('sf-scope')||'all';
 }
+/* Separate Website/Builder log folders — independent search, date range and
+   pagination per folder. State is mirrored into the URL route (#/security?...). */
+const SECURITY_FOLDER_PAGE_SIZE=25;
+const securityFolders={
+  mainOpen:false,
+  website:{open:false,q:'',level:'',action:'',category:'',source:'',from:'',to:'',page:1,loaded:false,total:null},
+  builder:{open:false,q:'',level:'',action:'',category:'',source:'',from:'',to:'',page:1,loaded:false,total:null},
+};
+function securityFolderQuery(scope){
+  const f=securityFolders[scope];
+  const params=new URLSearchParams({scope,limit:String(SECURITY_FOLDER_PAGE_SIZE),offset:String((f.page-1)*SECURITY_FOLDER_PAGE_SIZE)});
+  for(const k of['q','level','action','category','source','from','to']){if(f[k])params.set(k,String(f[k]))}
+  return params.toString();
+}
+function securityEventRows(events){
+  if(!events||!events.length)return '<tr><td colspan="7"><p class="empty-note">No matching events in this folder.</p></td></tr>';
+  return events.map(ev=>`<tr>
+      <td>${esc(securityDateTime(ev.ts))}<div><small class="faint">${ago(ev.ts)}</small></div></td>
+      <td><b>${esc(ev.ip)}</b><small class="faint"> ${esc(ev.country||'XX')}${ev.asn?` · AS${esc(ev.asn)}`:''}</small></td>
+      <td>${securityLevelBadge(ev.level)}</td>
+      <td><span class="pill">${esc(ev.sourceKind||ev.botClass||'browser')}</span><div><small class="faint">${esc(ev.sourceLabel||ev.botLabel||'')}</small></div><div><small class="faint">${esc((ev.ua||'').slice(0,120))}</small></div></td>
+      <td class="mono">${esc(ev.method||'')} ${esc(ev.path||'')}<div><small class="faint">${esc(ev.category||'')}</small></div>${(ev.searches||[]).length?`<div>${ev.searches.slice(0,3).map(q=>`<span class="pill muted">${esc(q)}</span>`).join(' ')}</div>`:''}</td>
+      <td>${esc(ev.reason||'')}</td>
+      <td>${ev.action==='blocked'?'<span class="badge-off">Blocked</span>':ev.action==='challenged'?'<span class="pill">Rate-limited</span>':'<span class="pill muted">Logged</span>'}</td>
+    </tr>`).join('');
+}
+function readSecurityFolderFilters(scope){
+  const host=$('#security-content');if(!host)return;
+  const f=securityFolders[scope];
+  const read=id=>{const el=host.querySelector(`#${id}`);return el?el.value.trim():''};
+  f.q=read(`sf-${scope}-q`);f.level=read(`sf-${scope}-level`);f.action=read(`sf-${scope}-action`);f.category=read(`sf-${scope}-category`);f.source=read(`sf-${scope}-source`);f.from=read(`sf-${scope}-from`);f.to=read(`sf-${scope}-to`);
+  f.page=1;
+}
+function clearSecurityFolderFilters(scope){
+  Object.assign(securityFolders[scope],{q:'',level:'',action:'',category:'',source:'',from:'',to:'',page:1});
+}
+function securityFolderPanel(scope,title,subtitle){
+  const f=securityFolders[scope];
+  return `<details class="design-panel" data-security-folder="${esc(scope)}" ${f.open?'open':''}>
+    <summary class="panel-top" style="cursor:pointer;list-style:none"><div><h2>${esc(title)}</h2><p>${subtitle}</p></div><span class="pill" data-folder-total="${esc(scope)}">${f.total===null?'…':f.total+' matching'}</span></summary>
+    <div class="filter-bar">
+      <input type="search" id="sf-${esc(scope)}-q" placeholder="Search IP, user-agent, path…" value="${esc(f.q)}">
+      <select id="sf-${esc(scope)}-level"><option value="">Any level</option>${['critical','high','medium','low'].map(l=>`<option value="${l}" ${f.level===l?'selected':''}>${l}</option>`).join('')}</select>
+      <select id="sf-${esc(scope)}-action"><option value="">Any action</option>${['blocked','challenged','logged'].map(a=>`<option value="${a}" ${f.action===a?'selected':''}>${a}</option>`).join('')}</select>
+      <select id="sf-${esc(scope)}-category"><option value="">Any category</option>${['streaming-media','admin-api','api','guest-access','listeners','analytics','user-api'].map(c=>`<option value="${c}" ${f.category===c?'selected':''}>${c}</option>`).join('')}</select>
+      <select id="sf-${esc(scope)}-source"><option value="">Any source</option>${[['ai','AI-claimed'],['search','Search bots'],['scraper','Scrapers / unknown automation'],['browser','Browsers'],['googlebot','Googlebot claim'],['gptbot-claimed','GPTBot claim'],['claude-claimed','Claude claim']].map(([v,l])=>`<option value="${v}" ${f.source===v?'selected':''}>${l}</option>`).join('')}</select>
+      <label><span>From</span><input type="date" id="sf-${esc(scope)}-from" value="${esc(f.from)}"></label>
+      <label><span>To</span><input type="date" id="sf-${esc(scope)}-to" value="${esc(f.to)}"></label>
+      <button type="button" class="button button-primary" data-security-folder-apply="${esc(scope)}">Apply</button>
+      <button type="button" class="button button-outline" data-security-folder-clear="${esc(scope)}">Clear</button>
+    </div>
+    <div class="table-scroll"><table class="listener-table"><thead><tr><th>WHEN</th><th>SOURCE IP</th><th>THREAT</th><th>CLIENT</th><th>REQUEST</th><th>REASON</th><th>ACTION</th></tr></thead><tbody data-folder-body="${esc(scope)}"><tr><td colspan="7"><p class="empty-note">Loading…</p></td></tr></tbody></table></div>
+    <div class="table-pagination"><span data-folder-pageinfo="${esc(scope)}"></span><div class="pagination-buttons"><button type="button" data-security-folder-prev="${esc(scope)}">← Previous</button><button type="button" data-security-folder-next="${esc(scope)}">Next →</button></div></div>
+  </details>`;
+}
+async function renderSecurityFolder(scope){
+  const f=securityFolders[scope];
+  const body=document.querySelector(`[data-folder-body="${scope}"]`);
+  const totalEl=document.querySelector(`[data-folder-total="${scope}"]`);
+  const pageEl=document.querySelector(`[data-folder-pageinfo="${scope}"]`);
+  if(!body)return;
+  let dash;
+  try{dash=await api(`/api/admin/security?${securityFolderQuery(scope)}`)}
+  catch(e){body.innerHTML=`<tr><td colspan="7"><p class="empty-note">${esc(e.message)}</p></td></tr>`;return}
+  f.loaded=true;f.total=dash.eventsTotal||0;
+  const pages=Math.max(1,Math.ceil(f.total/SECURITY_FOLDER_PAGE_SIZE));
+  if(f.page>pages){f.page=pages;return renderSecurityFolder(scope)}
+  body.innerHTML=securityEventRows(dash.events||[]);
+  if(totalEl)totalEl.textContent=f.total+' matching';
+  if(pageEl)pageEl.textContent=`${f.total?((f.page-1)*SECURITY_FOLDER_PAGE_SIZE+1):0}–${Math.min(f.page*SECURITY_FOLDER_PAGE_SIZE,f.total)} of ${f.total} events`;
+  const prev=document.querySelector(`[data-security-folder-prev="${scope}"]`),next=document.querySelector(`[data-security-folder-next="${scope}"]`);
+  if(prev)prev.disabled=f.page<=1;
+  if(next)next.disabled=f.page>=pages;
+  bindImages(body);
+}
 function securityLevelBadge(level){
   if(level==='critical'||level==='high')return '<span class="badge-off">'+level+'</span>';
   if(level==='medium')return '<span class="pill">Medium</span>';
@@ -1484,17 +1804,9 @@ async function renderSecurity(){
     ['Challenged (429)',s.challenged??0,'rate-limited requests','settings'],
     ['Whitelisted IPs',s.whitelistedIps??0,'trusted services allowed','check']
   ];
-  const events=dash.events||[];
-  const eventRows=events.length?events.map(ev=>`<tr>
-      <td>${esc(securityDateTime(ev.ts))}<div><small class="faint">${ago(ev.ts)}</small></div></td>
-      <td><b>${esc(ev.ip)}</b><small class="faint"> ${esc(ev.country||'XX')}${ev.asn?` · AS${esc(ev.asn)}`:''}</small></td>
-      <td>${securityLevelBadge(ev.level)}</td>
-      <td><span class="pill">${esc(ev.sourceKind||ev.botClass||'browser')}</span><div><small class="faint">${esc(ev.sourceLabel||ev.botLabel||'')}</small></div><div><small class="faint">${esc((ev.ua||'').slice(0,120))}</small></div></td>
-      <td class="mono">${esc(ev.method||'')} ${esc(ev.path||'')}<div><small class="faint">${esc(ev.category||'')}</small></div>${(ev.searches||[]).length?`<div>${ev.searches.slice(0,3).map(q=>`<span class="pill muted">${esc(q)}</span>`).join(' ')}</div>`:''}</td>
-      <td>${esc(ev.reason||'')}</td>
-      <td>${ev.action==='blocked'?'<span class="badge-off">Blocked</span>':ev.action==='challenged'?'<span class="pill">Rate-limited</span>':'<span class="pill muted">Logged</span>'}</td>
-    </tr>`).join('')
-    :'<tr><td colspan="7"><p class="empty-note">No suspicious activity recorded yet. Scrapers, bot tools and API abuse will appear here live.</p></td></tr>';
+  // Event logs now live in the separate Website/Builder folders below;
+  // the combined list was replaced so the dashboard stays clean. Historical
+  // events are preserved server-side and filtered per folder by scope.
   const websiteSummary=s.website||{};
   const builderSummary=s.builder||{};
   const websiteRows=securityIpRows(dash.websiteIps||[],'website');
@@ -1507,18 +1819,11 @@ async function renderSecurity(){
     <div class="design-panel"><div class="panel-top"><div><h2>AI Bot Blocked — detailed</h2><p>Separate list of every automation agent currently blocked (website and/or builder scope), with who searched what, when, from which country/IP/ASN, using which claimed agent (Google / GPTBot / Claude / other AI / scraper tool), recent endpoints, threat level, blocked-at time and reason.</p></div><span class="pill">${(dash.aiBlocked||aiWatch.blocked||[]).length} blocked</span></div>
       <div class="table-scroll"><table class="listener-table"><thead><tr><th>AGENT / SOURCE</th><th>IP · COUNTRY · FIRST/LAST SEEN</th><th>RISK</th><th>WHO SEARCHED WHAT</th><th>RECENT ENDPOINTS</th><th>ACTIVITY</th><th>BLOCK STATUS</th><th>CONTROLS</th></tr></thead><tbody>${aiBlockedRows}</tbody></table></div>
     </div>
-    <div class="design-panel"><div class="panel-top"><div><h2>Recent security events</h2><p>Every suspicious request the server detected — with the evidence used. AI-crawler labels are <b>self-declared user-agents only</b>: IP/UA alone cannot prove which service sent a request, so they are scored, not assumed malicious.</p></div><span class="faint">${dash.eventsTotal||0} matching</span></div>
-      <div class="filter-bar">
-        <input id="sf-q" type="search" placeholder="Search IP, user-agent, path…" value="${esc(securityFilters.q)}">
-        <select id="sf-level"><option value="">Any level</option>${['critical','high','medium','low'].map(l=>`<option value="${l}" ${securityFilters.level===l?'selected':''}>${l}</option>`).join('')}</select>
-        <select id="sf-action"><option value="">Any action</option>${['blocked','challenged','logged'].map(a=>`<option value="${a}" ${securityFilters.action===a?'selected':''}>${a}</option>`).join('')}</select>
-        <select id="sf-category"><option value="">Any category</option>${['streaming-media','admin-api','api','guest-access','listeners','analytics','user-api'].map(c=>`<option value="${c}" ${securityFilters.category===c?'selected':''}>${c}</option>`).join('')}</select>
-        <select id="sf-source"><option value="">Any source</option>${[['ai','AI-claimed'],['search','Search bots'],['scraper','Scrapers / unknown automation'],['browser','Browsers'],['googlebot','Googlebot claim'],['gptbot-claimed','GPTBot claim'],['claude-claimed','Claude claim']].map(([v,l])=>`<option value="${v}" ${securityFilters.source===v?'selected':''}>${l}</option>`).join('')}</select>
-        <select id="sf-scope"><option value="all">All scopes</option>${[['website','Website only'],['builder','Builder only']].map(([v,l])=>`<option value="${v}" ${securityFilters.scope===v?'selected':''}>${l}</option>`).join('')}</select>
-        <button type="button" class="button button-primary" data-security-apply>Apply filters</button>
-      </div>
-      <div class="table-scroll"><table class="listener-table"><thead><tr><th>WHEN</th><th>SOURCE IP</th><th>THREAT</th><th>CLIENT</th><th>REQUEST</th><th>REASON</th><th>ACTION</th></tr></thead><tbody>${eventRows}</tbody></table></div>
-    </div>
+    <details class="design-panel" id="security-events-main" ${securityFolders.mainOpen?'open':''}>
+      <summary class="panel-top" style="cursor:pointer;list-style:none"><div><h2>Recent Security Events</h2><p>Server-detected suspicious requests, separated by surface. Website events live only in <b>Website Logs</b>; Builder/Admin events live only in <b>Builder Logs</b>. AI-crawler labels are <b>self-declared user-agents only</b>: IP/UA alone cannot prove which service sent a request, so they are scored, not assumed malicious.</p></div><span class="pill">${dash.eventsTotal||0} total</span></summary>
+      ${securityFolderPanel('website','Website Logs','Songs, FM, media streaming, public APIs, guest/search/listeners traffic and search/AI/scraper sources.')}
+      ${securityFolderPanel('builder','Builder Logs','Builder pages, /api/admin/*, admin login/session flows and private-data probing.')}
+    </details>
     ${securityScopeCard('Website Security — public traffic','Songs, FM, media streaming, public APIs, guest/search/listeners traffic and search/AI/scraper sources. Block/Unblock/Whitelist here affects <b>website playback and public APIs only</b> — never Builder or admin access.',websiteSummary,websiteRows,'website')}
     ${securityScopeCard('Builder Security — private admin traffic','Builder pages, /api/admin/*, admin login/session flows, unpublished/private data probing and credential abuse. Block/Unblock/Whitelist here affects <b>Builder/admin access only</b> — it never stops normal website listening.',builderSummary,builderRows,'builder')}
     <p class="fine-print">Protection is enforced in the Worker before routing: blocklisted IPs get 403, abusive automation is rate-limited then auto-blocked, and flagged clients must present a short-lived signed token (10 min) for audio. Legitimate browsers, members, admins and search bots are never impeded. FM streams are third-party URLs and are protected at the detection layer. This log records only security evidence (IP, country, ASN, user-agent, path) — no unrelated personal data.</p>`;
@@ -1557,9 +1862,9 @@ document.addEventListener('click',async e=>{
   const secRefresh=e.target.closest('#security-refresh');if(secRefresh){renderSecurity();return}
   const secApply=e.target.closest('[data-security-apply]');if(secApply){readSecurityFilters();await renderSecurity();notify('Security filters applied.');return}
   const applyFilter=e.target.closest('[data-listener-apply]');
-  if(applyFilter){readListenerFilters();await renderListeners();notify('Filters applied.');return}
+  if(applyFilter){readListenerFilters();await renderListeners();writeBuilderRoute('listeners');notify('Filters applied.');return}
   const resetFilter=e.target.closest('[data-listener-reset]');
-  if(resetFilter){clearListenerFilters();await renderListeners();notify('Filters cleared.');return}
+  if(resetFilter){clearListenerFilters();await renderListeners();writeBuilderRoute('listeners');notify('Filters cleared.');return}
   const hrefresh=e.target.closest('#help-refresh');if(hrefresh){renderHelp();return}
   const st=e.target.closest('[data-ticket-status]');
   if(st){

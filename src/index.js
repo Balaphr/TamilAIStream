@@ -1745,6 +1745,122 @@ function clearMissingMediaUrls(value, existingKeys) {
   ]));
 }
 
+/* ---------- Library organization (canonical, backend-enforced) ----------
+   Every item carries: libraryCategory ('movie'|'fm'|'song'|'recording'),
+   parentMovieId (movie folder id, only for category 'movie') and
+   publishDestination ('movie:<id>'|'fm'|'songs'|'recordings'|'section:<id>').
+   An explicit admin-selected publishDestination always wins; legacy items
+   without one are migrated from existing relationships (movie membership,
+   homepage section, free-text category) without losing any data. Movie and
+   section memberships are REBUILT from these fields at publish time, so an
+   item can never leak into a Songs/Recordings grid or another movie. */
+const LIBRARY_CATEGORIES = new Set(['movie', 'fm', 'song', 'recording']);
+
+function normalizeLibraryFields(item, ctx) {
+  const movieIds = ctx.movieIds;
+  const sectionIds = ctx.sectionIds;
+  const isSong = item.mediaType === 'song';
+  let category = LIBRARY_CATEGORIES.has(item.libraryCategory) ? item.libraryCategory : '';
+  let parentMovieId = typeof item.parentMovieId === 'string' ? item.parentMovieId : '';
+  let destination = typeof item.publishDestination === 'string' ? item.publishDestination : '';
+
+  // Validate/repair an explicit destination against reality.
+  if (destination.startsWith('movie:')) {
+    const mid = destination.slice(6);
+    if (movieIds.has(mid)) { category = 'movie'; parentMovieId = mid; }
+    else destination = '';
+  } else if (destination.startsWith('section:')) {
+    const sid = destination.slice(8);
+    if (sectionIds.has(sid) && isSong) destination = 'section:' + sid;
+    else destination = '';
+  } else if (destination === 'fm') {
+    if (!isSong) { category = 'fm'; parentMovieId = ''; }
+    else destination = '';
+  } else if (destination === 'songs' || destination === 'recordings') {
+    if (isSong) { category = destination === 'songs' ? 'song' : 'recording'; parentMovieId = ''; }
+    else destination = '';
+  } else {
+    destination = '';
+  }
+
+  if (!destination) {
+    // Migration / derivation for items without an explicit destination.
+    const memberOf = (ctx.membership.get(String(item.id)) || []);
+    const sectionId = typeof item.sectionId === 'string' ? item.sectionId : '';
+    const categoryText = String(item.category || '').trim().toLowerCase();
+    if (!isSong) {
+      category = 'fm'; parentMovieId = ''; destination = 'fm';
+    } else if (parentMovieId && movieIds.has(parentMovieId) && category === 'movie') {
+      destination = 'movie:' + parentMovieId;
+    } else if (memberOf.length) {
+      parentMovieId = memberOf[0]; category = 'movie'; destination = 'movie:' + parentMovieId;
+    } else if (sectionId && sectionIds.has(sectionId)) {
+      destination = 'section:' + sectionId;
+      category = category === 'recording' ? 'recording' : 'song';
+      parentMovieId = '';
+    } else if (category === 'recording' || categoryText.includes('recording')) {
+      category = 'recording'; parentMovieId = ''; destination = 'recordings';
+    } else {
+      category = 'song'; parentMovieId = ''; destination = 'songs';
+    }
+  }
+
+  // Cross-field consistency: exactly one home per item.
+  if (destination.startsWith('movie:')) parentMovieId = destination.slice(6);
+  else if (destination !== 'movie:' + parentMovieId) parentMovieId = '';
+  if (destination.startsWith('section:')) item.sectionId = destination.slice(8);
+  else delete item.sectionId;
+  item.libraryCategory = category;
+  item.parentMovieId = parentMovieId;
+  item.publishDestination = destination;
+  return item;
+}
+
+function libraryContext(movies, customSections) {
+  const movieList = Array.isArray(movies) ? movies : [];
+  const sectionList = Array.isArray(customSections) ? customSections : [];
+  const membership = new Map();
+  for (const movie of movieList) {
+    for (const id of Array.isArray(movie.itemIds) ? movie.itemIds : []) {
+      const key = String(id);
+      if (!membership.has(key)) membership.set(key, []);
+      membership.get(key).push(String(movie.id));
+    }
+  }
+  return {
+    movieIds: new Set(movieList.map(m => String(m.id))),
+    sectionIds: new Set(sectionList.map(s => String(s.id))),
+    membership,
+  };
+}
+
+function rebuildMemberships(movies, customSections, items) {
+  const byId = new Map(items.map(item => [String(item.id), item]));
+  const movieItemIds = new Map();
+  const sectionItemIds = new Map();
+  for (const item of items) {
+    const dest = String(item.publishDestination || '');
+    if (dest.startsWith('movie:')) {
+      const mid = dest.slice(6);
+      if (!movieItemIds.has(mid)) movieItemIds.set(mid, []);
+      movieItemIds.get(mid).push(String(item.id));
+    } else if (dest.startsWith('section:')) {
+      const sid = dest.slice(8);
+      if (!sectionItemIds.has(sid)) sectionItemIds.set(sid, []);
+      sectionItemIds.get(sid).push(String(item.id));
+    }
+  }
+  const nextMovies = (Array.isArray(movies) ? movies : []).map(movie => ({
+    ...movie,
+    itemIds: (movieItemIds.get(String(movie.id)) || []).filter(id => byId.has(id)),
+  }));
+  const nextSections = (Array.isArray(customSections) ? customSections : []).map(section => ({
+    ...section,
+    itemIds: (sectionItemIds.get(String(section.id)) || []).filter(id => byId.has(id)),
+  }));
+  return { movies: nextMovies, customSections: nextSections };
+}
+
 function convertBuilderItem(item, mediaType) {
   return {
     id: String(item.id),
@@ -1775,7 +1891,13 @@ function convertBuilderItem(item, mediaType) {
     featured: item.featured === true,
     featuredRank: Number(item.featuredRank) || 0,
     sectionId: String(item.sectionId || ''),
-    inSection: Boolean(item.sectionId),
+    libraryCategory: String(item.libraryCategory || (mediaType === 'song' ? 'song' : 'fm')),
+    parentMovieId: String(item.parentMovieId || ''),
+    publishDestination: String(item.publishDestination || ''),
+    // Movie-collection songs live only inside their movie: keep them out of
+    // the general Songs grid/discover listings (website already honours
+    // inSection) while remaining resolvable for movie playback/search.
+    inSection: Boolean(item.sectionId) || String(item.publishDestination || '').startsWith('movie:'),
     enabled: item.enabled !== false,
     status: item.enabled === false ? 'inactive' : 'active',
     lyrics: String(item.lyrics || ''),
@@ -1792,10 +1914,23 @@ async function publishAttachedBuilderDraft(env, state) {
   const trash = await readAttachedBuilderTrash(env);
   const trashedIds = getBlockedBuilderIds(trash);
   const activeItems = draft.items.filter(item => !trashedIds.has(String(item.id)));
+  // Canonical library organization: normalize every item against the current
+  // movies/sections, then rebuild memberships from the items themselves.
+  // This repairs legacy leakage (movie songs also listed under Songs) without
+  // losing any item: membership-derived destinations are migrated first.
+  const ctx = libraryContext(draft.movies, draft.customSections);
+  for (const item of activeItems) normalizeLibraryFields(item, ctx);
+  const rebuilt = rebuildMemberships(
+    removeDeletedItemReferences(Array.isArray(draft.movies) ? draft.movies : [], trashedIds),
+    removeDeletedItemReferences(Array.isArray(draft.customSections) ? draft.customSections : [], trashedIds),
+    activeItems,
+  );
+  draft.movies = rebuilt.movies;
+  draft.customSections = rebuilt.customSections;
   const settings = removeDeletedItemReferences({
     ...(draft.settings || {}),
     directors: Array.isArray(draft.directors) ? draft.directors : [],
-    customSections: Array.isArray(draft.customSections) ? draft.customSections : [],
+    customSections: rebuilt.customSections,
     faq: Array.isArray(draft.faq) ? draft.faq : [],
   }, trashedIds);
   manifest.version = Number(manifest.version) || 1;
@@ -1804,10 +1939,10 @@ async function publishAttachedBuilderDraft(env, state) {
   await createAttachedBuilderSnapshot(env, manifest, 'Before studio publish');
   manifest.data = {
     ...(manifest.data || {}),
-    stations: activeItems.filter(item => item.mediaType !== 'song').map(item => convertBuilderItem(item, 'radio')),
-    songs: activeItems.filter(item => item.mediaType === 'song').map(item => convertBuilderItem(item, 'song')),
+    stations: activeItems.filter(item => item.libraryCategory === 'fm').map(item => convertBuilderItem(item, 'radio')),
+    songs: activeItems.filter(item => item.libraryCategory !== 'fm').map(item => convertBuilderItem(item, 'song')),
     siteSettings: settings,
-    moviesCollections: removeDeletedItemReferences(Array.isArray(draft.movies) ? draft.movies : [], trashedIds),
+    moviesCollections: rebuilt.movies,
     upcomingReleases: Array.isArray(draft.upcoming) ? draft.upcoming : [],
   };
   await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
@@ -2304,26 +2439,36 @@ async function handleAttachedBuilderTrashRestore(request, env) {
       state.draft.revision = (Number(state.draft.revision) || 0) + 1;
     }
     if (entry.wasPublished && wasPublishedClean) state.publishedRevision = state.draft.revision;
-    state.draft.movies = addItemToReferencedCollections(state.draft.movies, entry.references?.movieCollectionIds, itemId);
-    state.draft.customSections = addItemToReferencedCollections(state.draft.customSections, entry.references?.customSectionIds, itemId);
+    // Canonical destination wins; legacy Trash references only seed migration.
+    {
+      const restoredItem = state.draft.items.find(item => String(item.id) === itemId) || entry.item;
+      const ctx = libraryContext(state.draft.movies, state.draft.customSections);
+      if (!restoredItem.publishDestination && entry.references?.movieCollectionIds?.length) {
+        restoredItem.parentMovieId = String(entry.references.movieCollectionIds[0]);
+        restoredItem.libraryCategory = 'movie';
+        restoredItem.publishDestination = 'movie:' + restoredItem.parentMovieId;
+      }
+      normalizeLibraryFields(restoredItem, ctx);
+      const rebuilt = rebuildMemberships(state.draft.movies, state.draft.customSections,
+        state.draft.items.filter(item => !getBlockedBuilderIds(trash).has(String(item.id))));
+      state.draft.movies = rebuilt.movies;
+      state.draft.customSections = rebuilt.customSections;
+      entry._restoredRebuilt = rebuilt;
+    }
     state.draft.settings = {
       ...(state.draft.settings || {}),
-      customSections: addItemToReferencedCollections(state.draft.settings?.customSections, entry.references?.customSectionIds, itemId),
+      customSections: state.draft.customSections,
     };
     if (entry.wasPublished) {
       await createAttachedBuilderSnapshot(env, manifest, 'Before restoring item from Trash');
-      const field = entry.item.mediaType === 'song' ? 'songs' : 'stations';
+      const field = entry.item.libraryCategory === 'fm' ? 'stations' : (entry.item.mediaType === 'song' ? 'songs' : 'stations');
       const items = Array.isArray(manifest.data?.[field]) ? manifest.data[field] : [];
       const publishedItem = convertBuilderItem(entry.item, entry.item.mediaType === 'song' ? 'song' : 'radio');
       manifest.data[field] = [...items.filter(candidate => String(candidate.id || '') !== itemId), publishedItem];
-      manifest.data.moviesCollections = addItemToReferencedCollections(
-        manifest.data.moviesCollections, entry.references?.movieCollectionIds, itemId,
-      );
-      if (manifest.data.siteSettings) {
-        manifest.data.siteSettings.customSections = addItemToReferencedCollections(
-          manifest.data.siteSettings.customSections, entry.references?.customSectionIds, itemId,
-        );
-      }
+      const rebuiltNow = entry._restoredRebuilt || { movies: manifest.data.moviesCollections, customSections: manifest.data.siteSettings?.customSections };
+      manifest.data.moviesCollections = rebuiltNow.movies;
+      if (manifest.data.siteSettings) manifest.data.siteSettings.customSections = rebuiltNow.customSections;
+      delete entry._restoredRebuilt;
       manifest.updatedAt = new Date().toISOString();
       manifest.builderRevision = state.draft.revision;
       await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
