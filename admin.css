@@ -79,6 +79,28 @@ body { font-family: var(--font-family); background: var(--bg-primary); color: va
     background: var(--gradient-brand); border-radius: 14px; font-size: 20px; color: white;
     box-shadow: 0 4px 16px rgba(16,185,129,0.3);
 }
+/* Common website brand logo (same logo.svg as the main site header). */
+.login-brand-logo {
+    width: 48px; height: 48px; flex: 0 0 48px;
+    border-radius: 14px; object-fit: contain; display: block;
+}
+/* Smooth brand-logo motion matching the website: gentle entrance + float.
+   Transform/opacity only; disabled under prefers-reduced-motion. */
+@keyframes brandLogoIn {
+    from { opacity: 0; transform: translate3d(0, 10px, 0) scale(.96); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes brandLogoFloat {
+    0%, 100% { transform: translate3d(0, 0, 0); }
+    50% { transform: translate3d(0, -3px, 0); }
+}
+.login-brand-logo {
+    filter: drop-shadow(0 6px 18px rgba(255, 121, 95, .35));
+    animation: brandLogoIn .6s cubic-bezier(.2, .75, .2, 1) both, brandLogoFloat 3.6s ease-in-out .6s infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+    .login-brand-logo { animation: none !important; }
+}
 .login-logo h1 { font-size: 1.5rem; font-weight: 800; background: var(--gradient-brand); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
 .login-logo span { font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; font-weight: 500; }
 .login-subtitle { font-size: 0.85rem; color: var(--text-secondary); margin-top: 8px; }

@@ -80,6 +80,18 @@ window.UpgradePopup = (function () {
     height: 64px;
     display: block;
     filter: drop-shadow(0 6px 18px rgba(255, 117, 95, 0.35));
+    animation: acBrandLogoIn .6s cubic-bezier(.2, .75, .2, 1) both, acBrandLogoFloat 3.6s ease-in-out .6s infinite;
+}
+@keyframes acBrandLogoIn {
+    from { opacity: 0; transform: translate3d(0, 10px, 0) scale(.96); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes acBrandLogoFloat {
+    0%, 100% { transform: translate3d(0, 0, 0); }
+    50% { transform: translate3d(0, -3px, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .ac-popup-logo img { animation: none !important; }
 }
 .ac-popup-icon.login-icon {
     background: linear-gradient(135deg, #ff795f, #f05ba2);
