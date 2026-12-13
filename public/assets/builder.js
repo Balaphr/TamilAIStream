@@ -961,6 +961,44 @@ function securityIpRows(rows,scope){
     </tr>`;
   }).join('');
 }
+function securityAiWatchStrip(watch){
+  const sum=(watch&&watch.summary)||{};
+  return `<div class="design-panel" style="border-color:rgba(52,211,153,.35);background:linear-gradient(145deg,rgba(52,211,153,.10),rgba(16,185,129,.04))">
+    <div class="panel-top"><div><h2><span class="presence on" style="display:inline-block;margin-right:8px"></span>AI Bot Watch — 24/7 LIVE</h2><p>Every non-browser automation request is collected by the server immediately: agent/source claim, IP, country, ASN, user-agent, searched text, endpoint, scope and date-time. Confirmed abuse is challenged/auto-blocked by scope; search engines keep crawling normally.</p></div><span class="badge-live">Watching</span></div>
+    <div class="stats-grid">
+      <div class="stat"><div class="stat-top"><span>Detected agents</span>${icon('spark')}</div><strong>${sum.detectedAgents||0}</strong><small>unique IP + agent records</small></div>
+      <div class="stat"><div class="stat-top"><span>Bot requests</span>${icon('radio')}</div><strong>${sum.requests||0}</strong><small>automation traffic</small></div>
+      <div class="stat"><div class="stat-top"><span>Bot searches</span>${icon('search')}</div><strong>${sum.searches||0}</strong><small>captured search queries</small></div>
+      <div class="stat"><div class="stat-top"><span>Blocked agents</span>${icon('lock')}</div><strong>${sum.blockedAgents||0}</strong><small>${sum.blockedIps||0} blocked IPs</small></div>
+    </div>
+  </div>`;
+}
+function securityAiBlockedRows(bots){
+  if(!bots.length)return '<tr><td colspan="8"><p class="empty-note">No AI bots blocked yet. Blocked automation will appear here separately with full evidence.</p></td></tr>';
+  return bots.map(b=>{
+    const scopes=(b.scopes||[]).join(', ')||'—';
+    const searches=(b.recentSearches||[]).slice(0,3).map(s=>`<span class="pill muted">${esc(s.q||'')}</span>`).join(' ');
+    const paths=(b.recentPaths||[]).slice(0,3).map(p=>`<div class="mono">${esc(p.path||'')}<small class="faint"> · ${esc(p.scope||'')} · ${esc(p.category||'')}</small></div>`).join('');
+    const status=[b.websiteBlocked?'Website blocked':'',b.builderBlocked?'Builder blocked':'',b.websiteWhitelisted?'Website whitelisted':'',b.builderWhitelisted?'Builder whitelisted':''].filter(Boolean).join('<br>')||'Watching';
+    return `<tr>
+      <td><b>${esc(b.agent||b.sourceKind||'')}</b><div><small>${esc(b.sourceLabel||'')}</small></div><div><small class="faint">${esc(b.botClass||'')} · ${esc(b.sourceKind||'')}</small></div><div><small class="faint">${esc(b.ua||'')}</small></div></td>
+      <td><b>${esc(b.ip)}</b><small class="faint"> ${esc(b.country||'XX')}${b.asn?` · AS${esc(b.asn)}`:''}</small><div><small class="faint">First: ${esc(securityDateTime(b.firstSeenAt||b.firstSeen))}</small></div><div><small class="faint">Last: ${esc(securityDateTime(b.lastSeenAt||b.lastSeen))} (${ago(b.lastSeen)})</small></div></td>
+      <td>${securityLevelBadge(b.level)}<small class="faint"> score ${b.score||0}</small></td>
+      <td>${b.searchCount||0}<small class="faint"> searches</small><div>${searches||'<span class="faint">No captured search</span>'}</div><div><small class="faint">Last search: ${b.lastSearchAt?esc(securityDateTime(b.lastSearchAtIso||b.lastSearchAt)):'—'}</small></div></td>
+      <td>${paths||'<span class="faint">—</span>'}<div><small class="faint">Scopes: ${esc(scopes)}</small></div></td>
+      <td>${b.requestCount||0}<small class="faint"> req · ${b.eventCount||0} events</small></td>
+      <td><span class="badge-off">Blocked</span><div><small class="faint">${status}</small></div><div><small class="faint">Blocked: ${b.blockedAt?esc(securityDateTime(b.blockedAtIso||b.blockedAt)):'—'}</small></div><div><small class="faint">${esc(b.blockReason||'')}</small></div></td>
+      <td><div class="row-actions">${securityActionButtonsForBot(b)}</div></td>
+    </tr>`;
+  }).join('');
+}
+function securityActionButtonsForBot(b){
+  const btn=(action,scope,label)=>`<button type="button" class="button button-outline" data-security-${action}="${esc(b.ip)}" data-security-scope="${esc(scope)}">${label}</button>`;
+  return (b.websiteBlocked?btn('unblock','website','Unblock website'):btn('block','website','Block website'))
+    +(b.builderBlocked?btn('unblock','builder','Unblock builder'):btn('block','builder','Block builder'))
+    +(b.websiteWhitelisted?btn('unwhitelist','website','Unwhitelist'):btn('whitelist','website','Whitelist website'))
+    +(b.builderWhitelisted?btn('unwhitelist','builder','Unwhitelist'):btn('whitelist','builder','Whitelist builder'));
+}
 function securityScopeCard(title,subtitle,summary,rows,scope){
   const blockedLabel=scope==='builder'?'Builder':'Website';
   return `<div class="design-panel"><div class="panel-top"><div><h2>${esc(title)}</h2><p>${subtitle}</p></div><span class="pill">${esc(summary.trackedIps||0)} IPs</span></div>
@@ -1030,8 +1068,14 @@ async function renderSecurity(){
   const builderSummary=s.builder||{};
   const websiteRows=securityIpRows(dash.websiteIps||[],'website');
   const builderRows=securityIpRows(dash.builderIps||[],'builder');
+  const aiWatch=dash.aiWatch||{};
+  const aiBlockedRows=securityAiBlockedRows(dash.aiBlocked||(aiWatch.blocked||[]));
   host.innerHTML=`
+    ${securityAiWatchStrip(aiWatch)}
     <div class="stats-grid">${cards.map(([label,value,sub,ic])=>`<div class="stat"><div class="stat-top"><span>${label}</span>${icon(ic)}</div><strong>${value}</strong><small>${sub}</small></div>`).join('')}</div>
+    <div class="design-panel"><div class="panel-top"><div><h2>AI Bot Blocked — detailed</h2><p>Separate list of every automation agent currently blocked (website and/or builder scope), with who searched what, when, from which country/IP/ASN, using which claimed agent (Google / GPTBot / Claude / other AI / scraper tool), recent endpoints, threat level, blocked-at time and reason.</p></div><span class="pill">${(dash.aiBlocked||aiWatch.blocked||[]).length} blocked</span></div>
+      <div class="table-scroll"><table class="listener-table"><thead><tr><th>AGENT / SOURCE</th><th>IP · COUNTRY · FIRST/LAST SEEN</th><th>RISK</th><th>WHO SEARCHED WHAT</th><th>RECENT ENDPOINTS</th><th>ACTIVITY</th><th>BLOCK STATUS</th><th>CONTROLS</th></tr></thead><tbody>${aiBlockedRows}</tbody></table></div>
+    </div>
     <div class="design-panel"><div class="panel-top"><div><h2>Recent security events</h2><p>Every suspicious request the server detected — with the evidence used. AI-crawler labels are <b>self-declared user-agents only</b>: IP/UA alone cannot prove which service sent a request, so they are scored, not assumed malicious.</p></div><span class="faint">${dash.eventsTotal||0} matching</span></div>
       <div class="filter-bar">
         <input id="sf-q" type="search" placeholder="Search IP, user-agent, path…" value="${esc(securityFilters.q)}">

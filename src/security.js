@@ -25,6 +25,7 @@ const STATE_KEY = 'security/state.json';
 const LOG_KEY = 'security/log.json';
 const MAX_LOG = 2000;
 const MAX_IPS = 3000;
+const MAX_AI_BOTS = 500;
 const MAX_RECENT_SEARCHES_PER_IP = 20;
 const MAX_RECENT_PATHS_PER_IP = 12;
 const MEDIA_TOKEN_TTL_MS = 10 * 60 * 1000;
@@ -57,10 +58,18 @@ async function writeJSON(env, key, data) {
   });
 }
 
+function emptyAiWatch() {
+  return {
+    bots: {},
+    totals: { detected: 0, requests: 0, searches: 0, blockedIps: 0, blockedAgents: 0, websitesBlocked: 0, buildersBlocked: 0 },
+  };
+}
+
 function emptyState() {
   return {
     totals: { events: 0, blocked: 0, challenged: 0, aiClaimed: 0, scrapers: 0, apiAbuse: 0, mediaProtected: 0, adminProbes: 0 },
     ips: {},
+    aiWatch: emptyAiWatch(),
     updatedAt: Date.now(),
   };
 }
@@ -68,6 +77,20 @@ function ensureState(raw) {
   const s = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : emptyState();
   s.totals = { ...emptyState().totals, ...(s.totals || {}) };
   s.ips = s.ips || {};
+  if (!s.aiWatch || typeof s.aiWatch !== 'object') s.aiWatch = emptyAiWatch();
+  if (!s.aiWatch.bots || typeof s.aiWatch.bots !== 'object') s.aiWatch.bots = {};
+  s.aiWatch.totals = { ...emptyAiWatch().totals, ...(s.aiWatch.totals || {}) };
+  for (const bot of Object.values(s.aiWatch.bots)) {
+    if (!bot || typeof bot !== 'object') continue;
+    bot.recentSearches = Array.isArray(bot.recentSearches) ? bot.recentSearches : [];
+    bot.recentPaths = Array.isArray(bot.recentPaths) ? bot.recentPaths.slice(0, MAX_RECENT_PATHS_PER_IP) : [];
+    bot.scopes = Array.isArray(bot.scopes) ? [...new Set(bot.scopes.filter(x => x === 'website' || x === 'builder'))] : [];
+    bot.searchCount = Number(bot.searchCount) || bot.recentSearches.length || 0;
+    bot.requestCount = Number(bot.requestCount) || 0;
+    bot.eventCount = Number(bot.eventCount) || 0;
+    bot.blockedAt = Number(bot.blockedAt) || 0;
+    bot.blockReason = bot.blockReason || '';
+  }
   for (const row of Object.values(s.ips)) {
     if (!row || typeof row !== 'object') continue;
     row.recentSearches = Array.isArray(row.recentSearches) ? row.recentSearches : [];
@@ -467,6 +490,121 @@ function levelFor(score) {
   return 'low';
 }
 
+function isAutomationClass(botClass) {
+  return botClass === 'ai-crawler-claimed'
+    || botClass === 'known-search-bot'
+    || botClass === 'scraper-tool'
+    || botClass === 'unknown-automated';
+}
+
+function aiBotKey(ip, sourceKind) {
+  const safeIp = String(ip || 'unknown').replace(/[^a-zA-Z0-9.:_-]/g, '_').slice(0, 64);
+  const safeKind = String(sourceKind || 'automation').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 48);
+  return safeIp + '|' + safeKind;
+}
+
+function recordAiBotActivity(state, cls, scope, now, safePath, category, searchQueries, action, reason) {
+  if (!isAutomationClass(cls.botClass)) return null;
+  if (!state.aiWatch || typeof state.aiWatch !== 'object') state.aiWatch = emptyAiWatch();
+  if (!state.aiWatch.bots || typeof state.aiWatch.bots !== 'object') state.aiWatch.bots = {};
+  if (!state.aiWatch.totals || typeof state.aiWatch.totals !== 'object') state.aiWatch.totals = emptyAiWatch().totals;
+
+  const sourceKind = sourceKindFor(cls.botClass, cls.botLabel);
+  const key = aiBotKey(cls.ip, sourceKind);
+  let bot = state.aiWatch.bots[key];
+  const isNew = !bot;
+  if (!bot) {
+    bot = state.aiWatch.bots[key] = {
+      key, ip: cls.ip, country: cls.country, asn: cls.asn, ray: cls.ray,
+      botClass: cls.botClass, botLabel: cls.botLabel,
+      sourceKind, sourceLabel: sourceLabelFor(sourceKind, cls.botLabel),
+      agent: cls.botLabel || sourceKind,
+      ua: cls.ua, botScore: cls.botScore,
+      firstSeen: now, lastSeen: now, blockedAt: 0, blockReason: '',
+      requestCount: 0, eventCount: 0, searchCount: 0, lastSearchAt: 0,
+      recentSearches: [], recentPaths: [], scopes: [],
+      websiteBlocked: false, builderBlocked: false,
+      websiteWhitelisted: false, builderWhitelisted: false,
+      score: 0, level: 'low',
+    };
+    state.aiWatch.totals.detected++;
+  }
+
+  bot.lastSeen = now;
+  if (cls.country && cls.country !== 'XX') bot.country = cls.country;
+  if (cls.asn) bot.asn = cls.asn;
+  if (cls.ray) bot.ray = cls.ray;
+  if (cls.ua) bot.ua = cls.ua;
+  bot.botClass = cls.botClass;
+  bot.botLabel = cls.botLabel;
+  bot.sourceKind = sourceKind;
+  bot.sourceLabel = sourceLabelFor(sourceKind, cls.botLabel);
+  bot.agent = cls.botLabel || sourceKind;
+  bot.botScore = cls.botScore;
+  if (!bot.scopes.includes(scope)) bot.scopes.push(scope);
+  bot.requestCount++;
+  state.aiWatch.totals.requests++;
+  if (action && action !== 'allowed') {
+    bot.eventCount++;
+    if (action === 'blocked' && !bot.blockedAt) bot.blockedAt = now;
+    if (action === 'blocked' && reason) bot.blockReason = reason;
+  }
+  if (searchQueries && searchQueries.length) {
+    bot.searchCount += searchQueries.length;
+    bot.lastSearchAt = now;
+    state.aiWatch.totals.searches += searchQueries.length;
+    for (const q of searchQueries) {
+      bot.recentSearches.unshift({ q, ts: now, scope });
+      if (bot.recentSearches.length > MAX_RECENT_SEARCHES_PER_IP) bot.recentSearches.length = MAX_RECENT_SEARCHES_PER_IP;
+    }
+  }
+  bot.recentPaths.unshift({ ts: now, method: '', path: safePath || '', category: category || '', scope });
+  if (bot.recentPaths.length > MAX_RECENT_PATHS_PER_IP) bot.recentPaths.length = MAX_RECENT_PATHS_PER_IP;
+
+  const botKeys = Object.keys(state.aiWatch.bots);
+  if (botKeys.length > MAX_AI_BOTS) {
+    const oldest = botKeys
+      .map((k) => [k, state.aiWatch.bots[k].lastSeen || 0])
+      .sort((a, b) => a[1] - b[1])
+      .slice(0, botKeys.length - MAX_AI_BOTS);
+    for (const [oldKey] of oldest) delete state.aiWatch.bots[oldKey];
+  }
+  void isNew;
+  return bot;
+}
+
+function syncAiBotBlocks(state, row) {
+  if (!state.aiWatch || !state.aiWatch.bots) return;
+  for (const bot of Object.values(state.aiWatch.bots)) {
+    if (!bot || bot.ip !== row.ip) continue;
+    bot.websiteBlocked = row.websiteBlocked === true;
+    bot.builderBlocked = row.builderBlocked === true;
+    bot.websiteWhitelisted = row.websiteWhitelisted === true;
+    bot.builderWhitelisted = row.builderWhitelisted === true;
+    bot.score = row.score || 0;
+    bot.level = row.level || levelFor(bot.score);
+    if ((bot.websiteBlocked || bot.builderBlocked) && !bot.blockedAt) bot.blockedAt = Date.now();
+    if (bot.websiteBlocked || bot.builderBlocked) {
+      if (row.blockReason) bot.blockReason = row.blockReason;
+    } else if (!bot.websiteBlocked && !bot.builderBlocked) {
+      bot.blockedAt = 0;
+    }
+  }
+}
+
+function aiWatchSummary(state, bots) {
+  const totals = { ...(state.aiWatch && state.aiWatch.totals ? state.aiWatch.totals : emptyAiWatch().totals) };
+  const blockedBots = bots.filter(b => b.websiteBlocked || b.builderBlocked);
+  totals.blockedAgents = new Set(blockedBots.map(b => b.sourceKind)).size;
+  totals.blockedIps = new Set(blockedBots.map(b => b.ip)).size;
+  totals.websitesBlocked = bots.filter(b => b.websiteBlocked).length;
+  totals.buildersBlocked = bots.filter(b => b.builderBlocked).length;
+  totals.detectedAgents = bots.length;
+  totals.requests = bots.reduce((sum, b) => sum + (b.requestCount || 0), 0);
+  totals.searches = bots.reduce((sum, b) => sum + (b.searchCount || 0), 0);
+  return totals;
+}
+
 async function recordEvent(env, state, log, ev) {
   state.totals.events++;
   if (ev.action === 'blocked') state.totals.blocked++;
@@ -549,9 +687,11 @@ export async function securityGate(request, env, url, ctx) {
       const ev = { ...baseEv, level: 'critical', reason: row.blockReason || ('IP blocklisted for ' + scope + ' scope by administrator or auto-block'), action: 'blocked' };
       await recordEvent(env, state, log, ev);
       recordScopedActivity(state, scope, ip, now, category, 'blocked', cls.botClass, searchQueries.length);
+      recordAiBotActivity(state, cls, scope, now, safePath, category, searchQueries, 'blocked', ev.reason);
       if (scope === 'builder') row.builderEvents = (row.builderEvents || 0) + 1;
       else row.websiteEvents = (row.websiteEvents || 0) + 1;
       syncLegacyScopeFlags(row);
+      syncAiBotBlocks(state, row);
       state.updatedAt = now;
       const writes = [writeJSON(env, STATE_KEY, state), writeJSON(env, LOG_KEY, log)];
       if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.all(writes)); else await Promise.all(writes);
@@ -561,6 +701,8 @@ export async function securityGate(request, env, url, ctx) {
     // Signed-token media requests skip scoring: handleMediaGet verifies the
     // token (invalid/expired -> 403 there). Blocklisted IPs above stay blocked.
     if (url.pathname.startsWith('/api/media/') && url.searchParams.get('t')) {
+      recordAiBotActivity(state, cls, scope, now, safePath, category, searchQueries, null, '');
+      syncAiBotBlocks(state, row);
       state.updatedAt = now;
       const p = writeJSON(env, STATE_KEY, state);
       if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
@@ -584,6 +726,11 @@ export async function securityGate(request, env, url, ctx) {
       const k = url.pathname.slice('/api/media/'.length);
       if (row.mediaKeys.indexOf(k) < 0) row.mediaKeys.push(k);
       if (row.mediaKeys.length > BULK_MEDIA_DISTINCT_PER_MIN) flag('bulkmedia', 40, 'Bulk media access (' + row.mediaKeys.length + ' distinct objects/min)');
+      // Automation bulk scraping escalates fast: flagged clients pulling many
+      // distinct objects/minute are challenged, then scope-blocked.
+      if (cls.botClass !== 'browser' && cls.botClass !== 'known-search-bot' && row.mediaKeys.length >= 5) {
+        flag('automationbulk', 40, 'Automated bulk media scraping (' + row.mediaKeys.length + ' distinct objects/min)');
+      }
     }
     // Admin probing counts only UNAUTHENTICATED, non-browser admin hits.
     // A signed-in Studio (Bearer/cookie present) and ordinary browser boot
@@ -599,6 +746,8 @@ export async function securityGate(request, env, url, ctx) {
 
     const suspicious = row.score >= 25 || cls.botClass === 'scraper-tool' || cls.botClass === 'ai-crawler-claimed';
     if (!suspicious && !row.whitelisted) {
+      recordAiBotActivity(state, cls, scope, now, safePath, category, searchQueries, null, '');
+      syncAiBotBlocks(state, row);
       state.updatedAt = now;
       const p = writeJSON(env, STATE_KEY, state);
       if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
@@ -623,9 +772,11 @@ export async function securityGate(request, env, url, ctx) {
     const ev = { ...baseEv, level: row.level, reason: reason || 'Suspicious automation pattern', action };
     await recordEvent(env, state, log, ev);
     recordScopedActivity(state, scope, ip, now, category, action, cls.botClass, 0);
+    recordAiBotActivity(state, cls, scope, now, safePath, category, searchQueries, action, ev.reason);
     if (scope === 'builder') row.builderEvents = (row.builderEvents || 0) + 1;
     else row.websiteEvents = (row.websiteEvents || 0) + 1;
     syncLegacyScopeFlags(row);
+    syncAiBotBlocks(state, row);
     if (Object.keys(state.ips).length > MAX_IPS) {
       const sorted = Object.entries(state.ips).sort((a, b) => (a[1].lastSeen || 0) - (b[1].lastSeen || 0));
       for (const [k] of sorted.slice(0, Object.keys(state.ips).length - MAX_IPS)) delete state.ips[k];
@@ -780,9 +931,44 @@ export async function handleSecurityDashboardGet(env, url) {
       .sort((a, b) => (b.score - a.score) || (b.lastSeen - a.lastSeen));
 
     const aiEvents = log.events.filter(e => e.botClass === 'ai-crawler-claimed').length;
+    const aiBots = Object.values(state.aiWatch && state.aiWatch.bots ? state.aiWatch.bots : {})
+      .map(b => ({
+        key: b.key, ip: b.ip, country: b.country, asn: b.asn, ray: b.ray || '',
+        botClass: b.botClass, botLabel: b.botLabel, sourceKind: b.sourceKind, sourceLabel: b.sourceLabel,
+        agent: b.agent || b.botLabel || b.sourceKind, ua: (b.ua || '').slice(0, 240),
+        botScore: b.botScore ?? null,
+        firstSeen: b.firstSeen, lastSeen: b.lastSeen,
+        firstSeenAt: b.firstSeen ? new Date(b.firstSeen).toISOString() : '',
+        lastSeenAt: b.lastSeen ? new Date(b.lastSeen).toISOString() : '',
+        blockedAt: b.blockedAt || 0,
+        blockedAtIso: b.blockedAt ? new Date(b.blockedAt).toISOString() : '',
+        blockReason: b.blockReason || '',
+        requestCount: b.requestCount || 0, eventCount: b.eventCount || 0,
+        searchCount: b.searchCount || 0, lastSearchAt: b.lastSearchAt || 0,
+        lastSearchAtIso: b.lastSearchAt ? new Date(b.lastSearchAt).toISOString() : '',
+        recentSearches: (b.recentSearches || []).slice(0, MAX_RECENT_SEARCHES_PER_IP),
+        recentPaths: (b.recentPaths || []).slice(0, MAX_RECENT_PATHS_PER_IP),
+        scopes: b.scopes || [],
+        websiteBlocked: b.websiteBlocked === true,
+        builderBlocked: b.builderBlocked === true,
+        websiteWhitelisted: b.websiteWhitelisted === true,
+        builderWhitelisted: b.builderWhitelisted === true,
+        score: b.score || 0, level: b.level || 'low',
+        online: now - (b.lastSeen || 0) <= 5 * 60000,
+      }))
+      .filter(b => scope === 'all' || b.scopes.includes(scope))
+      .sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
+    const aiBlocked = aiBots.filter(b => b.websiteBlocked || b.builderBlocked);
     return json({
       ok: true,
       updatedAt: now,
+      aiWatch: {
+        watching: true,
+        label: 'AI Bot Watch — 24/7',
+        summary: aiWatchSummary(state, aiBots),
+        recent: aiBots.slice(0, 50),
+        blocked: aiBlocked,
+      },
       summary: {
         ...state.totals,
         aiClaimedEvents: aiEvents,
@@ -797,6 +983,8 @@ export async function handleSecurityDashboardGet(env, url) {
       ips,
       websiteIps: ips.filter(r => r.websiteRequests > 0 || matchesAllowedScopeIp(r, 'website', scopes)),
       builderIps: ips.filter(r => r.builderRequests > 0 || matchesAllowedScopeIp(r, 'builder', scopes)),
+      aiBots,
+      aiBlocked,
       filters: { q, level, action, category, source, scope, limit },
     });
   } catch (e) {
@@ -830,6 +1018,7 @@ async function mutateIp(env, body, mutate) {
   }
   mutate(row, scope);
   syncLegacyScopeFlags(row);
+  syncAiBotBlocks(state, row);
   state.updatedAt = now;
   await writeJSON(env, STATE_KEY, state);
   return json({
