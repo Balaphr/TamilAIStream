@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#100d14"><meta name="robots" content="noindex,nofollow"><title>Studio · TamilAI.stream</title><link rel="icon" type="image/svg+xml" href="/assets/logo.svg"><link rel="stylesheet" href="/assets/builder.css"><script src="/assets/builder.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#100d14"><meta name="robots" content="noindex,nofollow"><title>Studio · TamilAI.stream</title><link rel="icon" type="image/svg+xml" href="/assets/logo.svg"><link rel="stylesheet" href="/assets/builder.css"><script src="/ai-automation.js" defer></script><script src="/assets/builder.js" defer></script></head>
 <body>
 <div id="startup" class="startup"><span class="loader"></span><span>Opening your studio…</span></div>
 <section id="auth-view" class="auth-view" hidden>
@@ -67,6 +67,20 @@
  <form id="item-form" class="dialog-content">
   <div class="dialog-head"><div><p class="overline">YOUR MUSIC LIBRARY</p><h2 id="item-dialog-title">Add to your library</h2><p>Give your listeners something to love.</p></div><button type="button" class="icon-button" data-close-dialog="item-dialog" aria-label="Close">✕</button></div>
   <div class="dialog-body">
+   <div id="bulk-upload-box" class="full song-only" style="border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:6px">
+    <p class="overline">AI SONG UPLOAD</p>
+    <p style="margin:4px 0 10px">Drop a ZIP of songs or pick multiple audio files. Metadata is detected from embedded tags, filename and real duration — uncertain fields stay blank for your review. Thumbnails are manual only.</p>
+    <div class="form-grid">
+     <label class="field">ZIP archive (.zip)<div class="field-row"><input id="item-zip-upload" type="file" accept=".zip,application/zip" hidden><label class="upload-button" for="item-zip-upload">Choose ZIP</label></div><small>Extracts every audio file inside (MP3/WAV/OGG/M4A/AAC/FLAC), max 50 files.</small></label>
+     <label class="field">Multiple audio files<div class="field-row"><input id="item-audio-multi-upload" type="file" accept="audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/ogg,audio/flac,.mp3,.m4a,.aac,.wav,.ogg,.flac" multiple hidden><label class="upload-button" for="item-audio-multi-upload">Choose songs</label></div><small>Or upload one song below in the normal form.</small></label>
+     <label class="field full">Shared batch thumbnail (manual, optional)<div class="field-row"><input id="item-batch-cover" type="text" placeholder="HTTPS image URL, or upload one thumbnail for all queued songs"><label class="upload-button">Upload image<input id="item-batch-cover-upload" type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden></label></div><small>Thumbnails are never auto-generated or replaced. Leave empty to keep each song without a thumbnail.</small></label>
+    </div>
+    <div id="bulk-queue" hidden>
+     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:10px"><b>Review detected songs</b><span id="bulk-queue-count" class="faint"></span></div>
+     <div id="bulk-queue-list"></div>
+     <p id="bulk-queue-note" class="faint" style="margin-top:8px"></p>
+    </div>
+   </div>
    <div class="form-grid">
     <label class="field"><span id="item-name-label">Name</span> <span>*</span><input id="item-name" maxlength="140" required placeholder="e.g. Tamil 90s Hits"></label>
     <label class="field">Category <span>*</span><input id="item-category" maxlength="100" list="category-options" required placeholder="e.g. Hits Collection"><datalist id="category-options"></datalist></label>
@@ -94,10 +108,19 @@
     <label class="field">Homepage section<select id="item-section"></select><small>Leave it on “Automatic” to sit in the Radio / Songs grids, or drop it into one of your own homepage rows.</small></label>
     <label class="check-row"><input type="checkbox" id="item-featured"><span><b>Feature on home</b><small>Add to the featured carousel.</small></span></label>
     <label class="field">Featured order<input id="item-rank" type="number" min="0" max="9999" value="100"><small>Smaller numbers appear first.</small></label>
+    <label class="field full song-only" hidden>Website Publish Location<select id="item-publish-location"></select><small>Where this song appears after publishing. Automatic keeps it in the Radio / Songs grids; a homepage section or movie collection places it under that folder.</small></label>
+   </div>
+   <div style="border:1px solid var(--border);border-radius:14px;padding:14px;margin-top:14px" class="song-only" id="storage-destination-box">
+    <p class="overline">STORAGE DESTINATION</p>
+    <p style="margin:4px 0 10px">Existing providers only — the audio is uploaded to the provider you choose; nothing is duplicated into a new storage system.</p>
+    <div class="form-grid">
+     <label class="field">Storage provider<select id="item-storage-provider-destination"><option value="">Choose storage provider</option><option value="r2">Cloudflare R2</option><option value="own">Own Storage</option></select><small>Applies to the next audio or thumbnail upload in this form (and bulk queue uploads).</small></label>
+     <label class="field">Destination path<input id="item-storage-path" maxlength="120" placeholder="e.g. audio/tamil-new"><small>R2: used as the upload folder prefix (e.g. <code>audio/tamil-new</code>). Own Storage: kept as the requested category path hint; files still land in its sanctioned song/thumbnail categories.</small></label>
+    </div>
    </div>
    <p id="item-error" class="form-error" role="alert" hidden></p>
   </div>
-  <div class="dialog-actions"><button type="button" class="button button-outline" data-close-dialog="item-dialog">Cancel</button><button type="submit" class="button button-primary" id="item-save">Save to draft <svg><use href="/assets/icons.svg#check"/></svg></button></div>
+  <div class="dialog-actions"><button type="button" class="button button-outline" data-close-dialog="item-dialog">Cancel</button><button type="submit" class="button button-outline" id="item-save">Save to draft <svg><use href="/assets/icons.svg#check"/></svg></button><button type="button" class="button button-primary" id="item-save-publish">Save &amp; Publish <svg><use href="/assets/icons.svg#upload"/></svg></button></div>
  </form>
 </dialog>
 <dialog id="password-dialog"><form id="password-form" class="dialog-content small-dialog"><div class="dialog-head"><div><p class="overline">SECURITY</p><h2>Change password</h2><p>You will need to sign in again afterwards.</p></div><button type="button" class="icon-button" data-close-dialog="password-dialog" aria-label="Close">✕</button></div><div class="dialog-body"><label class="field">Current password<input name="current" type="password" autocomplete="current-password" required></label><label class="field">New password<input name="next" type="password" autocomplete="new-password" minlength="12" maxlength="256" required><small>Use at least 12 characters.</small></label><label class="field">Confirm new password<input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label><p id="password-error" class="form-error" role="alert" hidden></p></div><div class="dialog-actions"><button type="button" class="button button-outline" data-close-dialog="password-dialog">Cancel</button><button type="submit" class="button button-primary">Update password</button></div></form></dialog>

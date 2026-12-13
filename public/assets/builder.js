@@ -216,6 +216,12 @@ function editItem(id,defaultType='radio'){
  $('#original-note').textContent=x?.sourceNote||'Reference URL was not independently verified.';
  $('#use-original').disabled=!x?.originalUrl?.startsWith('https://');
  fillSectionPicker(x?x.sectionId:'');
+ const destProvider=document.getElementById('item-storage-provider-destination');if(destProvider)destProvider.value=currentAudioProvider||'';
+ const destPath=document.getElementById('item-storage-path');if(destPath)destPath.value=x?.storagePath||'';
+ bulkQueue=[];bulkBatchId=0;renderBulkQueue();
+ document.getElementById('item-zip-upload').value='';document.getElementById('item-audio-multi-upload').value='';document.getElementById('item-batch-cover-upload').value='';
+ document.getElementById('item-batch-cover').value='';
+ fillPublishLocation(x);
  $('#item-audio-upload').value='';$('#item-cover-upload').value='';noError($('#item-error'));bindImages($('#item-dialog'));$('#item-dialog').showModal();
 }
 $('#add-item').addEventListener('click',()=>editItem(null));
@@ -244,8 +250,10 @@ function mediaStorageDetails(url,upload,oldUrl,oldProvider,oldObjectId,selectedP
  if(selectedProvider==='r2'&&isR2MediaUrl(url))return{provider:'r2',objectId:''};
  return{provider:'external',objectId:''};
 }
+let itemSaveAndPublish=false;
 $('#item-form').addEventListener('submit',async e=>{
  e.preventDefault();const err=$('#item-error');noError(err);const old=draft.items.find(x=>x.id===editId);
+ if(!editId&&bulkQueue.length){const ok=await saveBulkQueue({publish:itemSaveAndPublish,err});itemSaveAndPublish=false;const nEl=document.getElementById('item-name'),cEl=document.getElementById('item-category');if(nEl)nEl.required=true;if(cEl)cEl.required=true;toggleSongFields();if(ok)$('#item-dialog').close();return}
  const url=$('#item-url').value.trim(),cover=$('#item-cover').value.trim(),enabled=$('#item-enabled').checked;
  if(enabled&&!url){error(err,'Add a working HTTPS stream or audio URL before showing this item.');return}
  if(!isHttpsOrLocal(url)||!isHttpsOrLocal(cover)){error(err,'Use HTTPS or an uploaded file. Raw HTTP links cannot play on an HTTPS site.');return}
@@ -271,6 +279,7 @@ $('#item-form').addEventListener('submit',async e=>{
  const rank=Number($('#item-rank').value);if(!Number.isInteger(rank)||rank<0||rank>9999){error(err,'Featured order must be a whole number from 0 to 9999.');return}
  const item={id:old?.id||uuid(),sourceId:old?.sourceId||'',name:$('#item-name').value.trim(),category:$('#item-category').value.trim(),description:$('#item-description').value.trim(),streamUrl:url,originalUrl:old?.originalUrl||'',coverUrl:cover,audioStorageProvider:audioStorage.provider,audioObjectId:audioStorage.objectId,coverStorageProvider:coverStorage.provider,coverObjectId:coverStorage.objectId,lyrics:$('#item-lyrics').value.slice(0,5000),mediaType,format:$('#item-format').value,enabled,featured:$('#item-featured').checked,featuredRank:rank,testStatus:old&&old.streamUrl===url?old.testStatus:url?'admin-added':'needs-url',sourceNote:old?.sourceNote||'Added by the administrator; not independently tested.',...songMetadata};
  if(!item.name||!item.category){error(err,'Name and category are required.');return}
+ const publishLoc=readPublishLocation();
  const sectionId=$('#item-section').value||'';
  if(sectionId)item.sectionId=sectionId;else delete item.sectionId;
  // keep the chosen homepage section's item list in sync with the library
@@ -281,10 +290,25 @@ $('#item-form').addEventListener('submit',async e=>{
    if(sec.id===sectionId&&!inside)sec.itemIds.push(item.id);
    if(sec.id!==sectionId&&inside)sec.itemIds=sec.itemIds.filter(id=>id!==item.id);
  }
+ // Website Publish Location -> movie collection membership (move, never duplicate)
+ if(publishLoc.movieId){
+   if(!Array.isArray(draft.movies))draft.movies=[];
+   for(const m of draft.movies){if(!Array.isArray(m.itemIds))m.itemIds=[];const inside=m.itemIds.includes(item.id);if(m.id===publishLoc.movieId&&!inside)m.itemIds.push(item.id);if(m.id!==publishLoc.movieId&&inside)m.itemIds=m.itemIds.filter(id=>id!==item.id)}
+ }
+ else if(Array.isArray(draft.movies)){
+   for(const m of draft.movies){if(Array.isArray(m.itemIds)&&m.itemIds.includes(item.id))m.itemIds=m.itemIds.filter(id=>id!==item.id)}
+ }
+ const destPathVal=document.getElementById('item-storage-path')?.value.trim()||'';
+ if(destPathVal)item.storagePath=sanitizeStoragePath(destPathVal,item.audioStorageProvider==='own'?'songs':'audio');
+ else delete item.storagePath;
  if(old)draft.items[draft.items.findIndex(x=>x.id===old.id)]=item;else draft.items.unshift(item);
  markDirty();const button=$('#item-save');button.disabled=true;
  const ok=await saveDraft();button.disabled=false;
- if(ok){$('#item-dialog').close();renderOverview();renderLibrary()}
+ if(ok){
+   $('#item-dialog').close();renderOverview();renderLibrary();renderMovies();
+   if(itemSaveAndPublish){itemSaveAndPublish=false;await publish()}
+   else notify(item.mediaType==='song'?'Song saved to draft. Publish when ready.':'Saved to draft. Publish when ready.');
+ }
  else error(err,'Could not save. Check the URL format and try again.');
 });
 function uploadCategoryFor(kind){
@@ -319,7 +343,12 @@ function uploadWithProgress(path,formData,onProgress){
   xhr.send(formData);
  });
 }
-async function uploadFile(file,kind,provider=defaultStorageProvider){
+function sanitizeStoragePath(raw,fallback){
+ const parts=String(raw||'').replace(/\\/g,'/').split('/').map(s=>s.trim().replace(/[^a-zA-Z0-9._-]+/g,'-')).filter(s=>s&&s!=='.'&&s!=='..');
+ const joined=parts.join('/').slice(0,120);
+ return joined||fallback;
+}
+async function uploadFile(file,kind,provider=defaultStorageProvider,destinationPath=''){
  if(!file||file.size===0)throw new Error('No file selected or the file is empty.');
  const limit=kind==='audio'?50*1024*1024:8*1024*1024;
  if(file.size>limit)throw new Error(kind==='audio'?'Audio files must be 50 MB or smaller.':'Images must be 8 MB or smaller.');
@@ -329,11 +358,413 @@ async function uploadFile(file,kind,provider=defaultStorageProvider){
   return uploadWithProgress('/api/admin/own-storage/upload',body,setUploadProgress);
  }
  if(provider!=='r2')throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');
- const body=new FormData();body.append('folder',kind==='audio'?'audio':'albums');body.append('category',category);body.append('file',file);
+ const baseFolder=kind==='audio'?'audio':'albums';
+ const folder=sanitizeStoragePath(destinationPath,baseFolder)||baseFolder;
+ const body=new FormData();body.append('folder',folder);body.append('category',category);body.append('file',file);
  return uploadWithProgress('/api/upload',body,setUploadProgress);
 }
-$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading audio…');const out=await uploadFile(e.target.files[0],'audio',provider);itemAudioUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
-$('#item-cover-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading thumbnail…');const out=await uploadFile(e.target.files[0],'image',provider);itemCoverUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-cover').value=out.url;$('#item-cover-preview').dataset.failed='';$('#item-cover-preview').src=out.url;notify('Thumbnail uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
+
+/* ---------- AI song upload: ZIP extraction + metadata detection ---------- */
+const BULK_MAX_FILES=50,BULK_MAX_ENTRY_BYTES=50*1024*1024,BULK_MAX_TOTAL_BYTES=200*1024*1024;
+const AUDIO_EXT_RE=/\.(mp3|wav|ogg|oga|aac|m4a|flac|opus|webm)$/i;
+let bulkQueue=[];let bulkBatchId=0;
+function bulkAudioMime(name){
+ const ext=(name.split('.').pop()||'').toLowerCase();
+ return {mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg',oga:'audio/ogg',aac:'audio/aac',m4a:'audio/mp4',flac:'audio/flac',opus:'audio/ogg',webm:'audio/webm'}[ext]||'application/octet-stream';
+}
+async function inflateRaw(bytes){
+ if(typeof DecompressionStream==='undefined')throw new Error('This browser cannot unzip deflated entries. Re-zip with Store compression or use another browser.');
+ const ds=new DecompressionStream('deflate-raw');
+ const stream=new Blob([bytes]).stream().pipeThrough(ds);
+ return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function extractZipAudioFiles(zipFile){
+ const buf=new Uint8Array(await zipFile.arrayBuffer());
+ const view=new DataView(buf.buffer,buf.byteOffset,buf.byteLength);
+ let eocd=-1;
+ for(let i=buf.length-22;i>=0;i--){if(view.getUint32(i,true)===0x06054b50){eocd=i;break}}
+ if(eocd<0)throw new Error('Not a valid ZIP archive.');
+ const count=view.getUint16(eocd+10,true);
+ let off=view.getUint32(eocd+16,true);
+ const decoder=new TextDecoder('utf-8');
+ const files=[];let total=0;
+ for(let n=0;n<count;n++){
+  if(off+46>buf.length||view.getUint32(off,true)!==0x02014b50)break;
+  const method=view.getUint16(off+10,true);
+  const compSize=view.getUint32(off+20,true);
+  const uncompSize=view.getUint32(off+24,true);
+  const nameLen=view.getUint16(off+28,true);
+  const extraLen=view.getUint16(off+30,true);
+  const commentLen=view.getUint16(off+32,true);
+  const localOff=view.getUint32(off+42,true);
+  const rawName=decoder.decode(buf.subarray(off+46,off+46+nameLen));
+  off+=46+nameLen+extraLen+commentLen;
+  const name=rawName.replace(/\\/g,'/');
+  if(!name||name.endsWith('/')||name.startsWith('/')||name.split('/').includes('..'))continue;
+  if(!AUDIO_EXT_RE.test(name))continue;
+  if(uncompSize>BULK_MAX_ENTRY_BYTES)throw new Error(`"${name}" is larger than 50 MB.`);
+  total+=uncompSize;
+  if(total>BULK_MAX_TOTAL_BYTES)throw new Error('ZIP contents exceed the 200 MB bulk limit.');
+  if(files.length>=BULK_MAX_FILES)throw new Error(`ZIP contains more than ${BULK_MAX_FILES} audio files.`);
+  if(localOff+30>buf.length||view.getUint32(localOff,true)!==0x04034b50)continue;
+  const lName=view.getUint16(localOff+26,true),lExtra=view.getUint16(localOff+28,true);
+  const dataStart=localOff+30+lName+lExtra;
+  const comp=buf.subarray(dataStart,dataStart+compSize);
+  let data;
+  if(method===0)data=new Uint8Array(comp);
+  else if(method===8)data=await inflateRaw(comp);
+  else continue;
+  if(data.length>BULK_MAX_ENTRY_BYTES)throw new Error(`"${name}" is larger than 50 MB.`);
+  const baseName=name.split('/').pop();
+  files.push(new File([data],baseName,{type:bulkAudioMime(baseName),lastModified:zipFile.lastModified||Date.now()}));
+ }
+ if(!files.length)throw new Error('No audio files found inside that ZIP.');
+ return files;
+}
+function decodeTagText(bytes,encoding){
+ try{
+  if(encoding===1)return new TextDecoder('utf-16').decode(bytes).replace(/\u0000+$/,'').trim();
+  if(encoding===2)return new TextDecoder('utf-16be').decode(bytes).replace(/\u0000+$/,'').trim();
+  if(encoding===3)return new TextDecoder('utf-8').decode(bytes).replace(/\u0000+$/,'').trim();
+  return new TextDecoder('windows-1252').decode(bytes).replace(/\u0000+$/,'').trim();
+ }catch{return ''}
+}
+async function readId3Tags(file){
+ try{
+  const head=new Uint8Array(await file.slice(0,1024*1024).arrayBuffer());
+  if(!(head[0]===73&&head[1]===68&&head[2]===51))return{};
+  const size=((head[6]&127)<<21)|((head[7]&127)<<14)|((head[8]&127)<<7)|(head[9]&127);
+  const body=head.subarray(10,Math.min(head.length,10+size));
+  const out={};let pos=0;
+  while(pos+10<=body.length){
+   const id=new TextDecoder().decode(body.subarray(pos,pos+4));
+   if(!/^[A-Z0-9]{4}$/.test(id))break;
+   const sz=(body[pos+4]<<24)|(body[pos+5]<<16)|(body[pos+6]<<8)|body[pos+7];
+   if(sz<=0||pos+10+sz>body.length)break;
+   const payload=body.subarray(pos+10,pos+10+sz);
+   if(payload.length>1){const text=decodeTagText(payload.subarray(1),payload[0]);if(text)out[id]=text}
+   pos+=10+sz;
+  }
+  return{title:out.TIT2||'',artist:out.TPE1||'',album:out.TALB||'',composer:out.TCOM||'',genre:out.TCON||'',year:(out.TYER||out.TDRC||'').match(/\d{4}/)?.[0]||''};
+ }catch{return{}}
+}
+async function readVorbisTags(file){
+ try{
+  const head=new Uint8Array(await file.slice(0,512*1024).arrayBuffer());
+  const dec=new TextDecoder('utf-8',{fatal:false});
+  const out={};
+  const indexOfSeq=(needle,from=0)=>{outer:for(let i=from;i+needle.length<=head.length;i++){for(let j=0;j<needle.length;j++)if(head[i+j]!==needle[j])continue outer;return i}return -1};
+  const parseComment=(block)=>{
+   if(block.length<8)return;
+   const dv=new DataView(block.buffer,block.byteOffset,block.byteLength);
+   let p=dv.getUint32(0,true);
+   const vendorLen=dv.getUint32(4,true);p+=4+vendorLen;
+   if(p+4>block.length)return;
+   let count=dv.getUint32(p,true);p+=4;
+   for(let i=0;i<count&&p+4<=block.length;i++){
+    const l=dv.getUint32(p,true);p+=4;if(p+l>block.length)break;
+    const kv=dec.decode(block.subarray(p,p+l));p+=l;
+    const eq=kv.indexOf('=');if(eq>0)out[kv.slice(0,eq).toLowerCase()]=kv.slice(eq+1).trim();
+   }
+  };
+  const flacAt=indexOfSeq([0x66,0x4c,0x61,0x43]);
+  if(flacAt>=0){
+   let off=flacAt+4;
+   while(off+4<=head.length){
+    const last=head[off]&128,type=head[off]&127;
+    const len=(head[off+1]<<16)|(head[off+2]<<8)|head[off+3];
+    if(type===4)parseComment(head.subarray(off+4,off+4+len));
+    off+=4+len;if(last)break;
+   }
+  }else{
+   const marker=[0x03,0x76,0x6f,0x72,0x62,0x69,0x73];
+   const at=indexOfSeq(marker);
+   if(at>=0){
+    const block=head.subarray(at,Math.min(head.length,at+256*1024));
+    const dv=new DataView(block.buffer,block.byteOffset,block.byteLength);
+    let p=7;
+    if(p+4<=block.length){
+     const vendorLen=dv.getUint32(p,true);p+=4+vendorLen;
+     if(p+4<=block.length){
+      let count=dv.getUint32(p,true);p+=4;
+      for(let i=0;i<count&&p+4<=block.length;i++){
+       const l=dv.getUint32(p,true);p+=4;if(p+l>block.length)break;
+       const kv=dec.decode(block.subarray(p,p+l));p+=l;
+       const eq=kv.indexOf('=');if(eq>0)out[kv.slice(0,eq).toLowerCase()]=kv.slice(eq+1).trim();
+      }
+     }
+    }
+   }
+  }
+  return{title:out.title||'',artist:out.artist||'',album:out.album||'',composer:out.composer||'',singer:out.performer||out.artist||'',genre:out.genre||'',year:(out.date||out.year||'').match(/\d{4}/)?.[0]||''};
+ }catch{return{}}
+}
+async function detectSongMetadata(file){
+ const intel=window.AIAutomation?.parseFilenameIntelligence?window.AIAutomation.parseFilenameIntelligence(file.name):{};
+ const isFlacOrOgg=/\.(flac|ogg|oga|opus)$/i.test(file.name);
+ const isMp3=/\.mp3$/i.test(file.name);
+ const [id3,vorbis]=await Promise.all([
+  isMp3?readId3Tags(file).catch(()=>({})):Promise.resolve({}),
+  isFlacOrOgg?readVorbisTags(file).catch(()=>({})):Promise.resolve({})
+ ]);
+ const tagTitle=id3.title||vorbis.title||'';
+ const tagArtist=id3.artist||vorbis.artist||'';
+ const tagAlbum=id3.album||vorbis.album||'';
+ const tagComposer=id3.composer||vorbis.composer||'';
+ let durationSec=0,hash='';
+ try{
+  if(window.AIAutomation?.extractAudioMetadata){const m=await window.AIAutomation.extractAudioMetadata(file);durationSec=m.duration||0;hash=m.hash||''}
+ }catch{}
+ if(!durationSec){
+  try{
+   const url=URL.createObjectURL(file);const a=document.createElement('audio');a.preload='metadata';
+   durationSec=await new Promise(res=>{const to=setTimeout(()=>res(0),4000);a.onloadedmetadata=()=>{clearTimeout(to);res(Number.isFinite(a.duration)?Math.round(a.duration):0)};a.onerror=()=>{clearTimeout(to);res(0)};a.src=url});
+   URL.revokeObjectURL(url);
+  }catch{}
+ }
+ const fmtDur=s=>{if(!s||!Number.isFinite(s)||s<=0)return'';const m=Math.floor(s/60);const ss=Math.round(s%60);return m+':'+String(ss===60?0:ss).padStart(2,'0')};
+ const genreAllowed=['Love','Action','Comedy','Emotional','Devotional'];
+ const rawGenre=id3.genre||vorbis.genre||intel.genre||'';
+ const genre=genreAllowed.find(g=>g.toLowerCase()===String(rawGenre).toLowerCase().replace(/[()]/g,''))||'';
+ const langAllowed=['Tamil','Hindi','Telugu','Malayalam'];
+ const language=langAllowed.find(l=>l.toLowerCase()===String(intel.language||'').toLowerCase())||'';
+ let existingMatches=[];
+ try{
+  if(window.AIAutomation?.detectDuplicates){
+   const probe={title:tagTitle||intel.title||'',artist:tagArtist||intel.artist||'',movie:tagAlbum||intel.movie||'',hash,duration:durationSec};
+   existingMatches=window.AIAutomation.detectDuplicates(probe,draft.items||[]).slice(0,2);
+  }
+ }catch{}
+ return{
+  title:tagTitle||intel.title||'',artist:tagArtist||intel.artist||'',movie:tagAlbum||intel.movie||'',
+  director:tagComposer||'',singer:vorbis.singer||tagArtist||'',
+  duration:fmtDur(durationSec),durationSec,year:String(id3.year||vorbis.year||intel.year||'').match(/\d{4}/)?.[0]||'',
+  language,genre,hash,existingMatches
+ };
+}
+
+
+$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading audio…');const __f=e.target.files[0];const out=await uploadFile(__f,'audio',provider,document.getElementById('item-storage-path')?.value||'');itemAudioUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.');try{const md=await detectSongMetadata(__f);const fillOnly=(id,val)=>{const el=document.getElementById(id);if(el&&!el.value&&val)el.value=val};fillOnly('item-artist',md.artist);fillOnly('item-movie',md.movie);fillOnly('item-director',md.director);fillOnly('item-singer',md.singer);fillOnly('item-year',md.year);fillOnly('item-duration',md.duration);if(md.language){const el=document.getElementById('item-language');if(el&&!el.value)el.value=md.language}if(md.genre){const el=document.getElementById('item-genre');if(el&&!el.value)el.value=md.genre}if(!document.getElementById('item-name').value&&md.title)document.getElementById('item-name').value=md.title}catch{}}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
+/* ---------- bulk queue, publish location, destination sync ---------- */
+function syncDestinationProvider(from){
+ const dest=document.getElementById('item-storage-provider-destination');
+ const orig=document.getElementById('item-storage-provider');
+ if(!dest||!orig)return;
+ if(from==='dest'){orig.value=dest.value}
+ else{dest.value=orig.value||''}
+}
+function selectedStorageProvider(){
+ const dest=document.getElementById('item-storage-provider-destination');
+ const orig=document.getElementById('item-storage-provider');
+ return dest?.value||orig?.value||'';
+}
+function fillPublishLocation(item){
+ const sel=document.getElementById('item-publish-location');
+ if(!sel)return;
+ const sections=(draft.customSections||[]).slice().sort((a,b)=>(a.rank??100)-(b.rank??100));
+ const movies=(draft.movies||[]).slice().sort((a,b)=>(a.rank??100)-(b.rank??100));
+ let current='automatic';
+ if(item){
+  const inMovie=movies.find(m=>(m.itemIds||[]).includes(item.id));
+  if(inMovie)current='movie:'+inMovie.id;
+  else if(item.sectionId)current='section:'+item.sectionId;
+ }
+ sel.innerHTML='<option value="automatic">Automatic — Radio / Songs grid</option>'
+  +sections.map(s=>`<option value="section:${esc(s.id)}">${esc(s.title)} (homepage section)</option>`).join('')
+  +movies.map(m=>`<option value="movie:${esc(m.id)}">${esc(m.title)} (movie collection)</option>`).join('');
+ sel.value=current;
+ if(item&&item.sectionId){const s=document.getElementById('item-section');if(s)s.value=item.sectionId}
+}
+function readPublishLocation(){
+ const sel=document.getElementById('item-publish-location');
+ const val=sel?sel.value:'automatic';
+ const sectionSel=document.getElementById('item-section');
+ if(val.startsWith('section:')){const id=val.slice(8);if(sectionSel)sectionSel.value=id;return{sectionId:id,movieId:''}}
+ if(val.startsWith('movie:')){if(sectionSel)sectionSel.value='';return{sectionId:'',movieId:val.slice(6)}}
+ if(sectionSel)sectionSel.value='';
+ return{sectionId:'',movieId:''};
+}
+async function addFilesToBulkQueue(fileList,sourceLabel){
+ const provider=selectedStorageProvider();
+ if(!provider){notify('Choose Cloudflare R2 or Own Storage in Storage Destination first.');return}
+ const batch=++bulkBatchId;
+ const err=$('#item-error');
+ try{
+  showUploadProgress(sourceLabel?`Preparing ${sourceLabel}...`:'Reading songs...');
+  const entries=[];
+  for(const file of fileList){
+   const md=await detectSongMetadata(file);
+   entries.push({id:'q'+Date.now().toString(36)+Math.random().toString(36).slice(2,7),file,meta:md,coverUrl:'',coverUpload:null,status:'ready'});
+  }
+  if(batch!==bulkBatchId)return;
+  bulkQueue=bulkQueue.concat(entries);
+  renderBulkQueue();
+  const dupCount=entries.filter(e=>e.meta.existingMatches&&e.meta.existingMatches.length).length;
+  notify(`${entries.length} song(s) queued for review.${dupCount?` ${dupCount} possible duplicate(s) flagged.`:''} Edit detected fields, then Save to draft or Save & Publish.`);
+ }catch(ex){error(err,ex.message||'Could not read those files.')}
+ finally{hideUploadProgress()}
+}
+function renderBulkQueue(){
+ const box=document.getElementById('bulk-queue');
+ const list=document.getElementById('bulk-queue-list');
+ const count=document.getElementById('bulk-queue-count');
+ const note=document.getElementById('bulk-queue-note');
+ if(!box||!list)return;
+ box.hidden=!bulkQueue.length;
+ if(count)count.textContent=bulkQueue.length?`${bulkQueue.length} queued`:'';
+ if(note)note.textContent=bulkQueue.length?'Detected fields are editable. Blank means not detected — nothing was invented. Thumbnails stay manual.':'';
+ const langOpts=m=>['Tamil','Hindi','Telugu','Malayalam'].map(l=>`<option ${m.language===l?'selected':''} value="${l}">${l}</option>`).join('');
+ const genreOpts=m=>['Love','Action','Comedy','Emotional','Devotional'].map(g=>`<option ${m.genre===g?'selected':''} value="${g}">${g}</option>`).join('');
+ list.innerHTML=bulkQueue.map((q,idx)=>{
+  const m=q.meta||{};
+  const dup=q.meta.existingMatches&&q.meta.existingMatches.length?`<p class="faint" style="color:#b7791f">Possible duplicate in library: ${q.meta.existingMatches.map(x=>esc(x.name||x.title||'existing song')).join(', ')}. If the uploaded file matches, that song is updated instead of duplicated.</p>`:'';
+  return `<div class="bulk-row" data-bulk-index="${idx}" style="border:1px solid var(--border);border-radius:12px;padding:12px;margin-top:10px">
+   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center"><b>${esc(q.file.name)}</b><span class="faint">${esc(m.duration||'duration unknown')}</span></div>
+   ${dup}
+   <div class="form-grid" style="margin-top:8px">
+    <label class="field">Song title<input data-bulk-field="title" value="${esc(m.title||'')}" maxlength="140" placeholder="Not detected"></label>
+    <label class="field">Artist<input data-bulk-field="artist" value="${esc(m.artist||'')}" maxlength="120" placeholder="Not detected"></label>
+    <label class="field">Movie<input data-bulk-field="movie" value="${esc(m.movie||'')}" maxlength="140" placeholder="Not detected"></label>
+    <label class="field">Music director<input data-bulk-field="director" value="${esc(m.director||'')}" maxlength="120" placeholder="Not detected"></label>
+    <label class="field">Singer<input data-bulk-field="singer" value="${esc(m.singer||'')}" maxlength="120" placeholder="Not detected"></label>
+    <label class="field">Duration<input data-bulk-field="duration" value="${esc(m.duration||'')}" maxlength="8" placeholder="3:45"></label>
+    <label class="field">Language<select data-bulk-field="language"><option value="">Not detected</option>${langOpts(m)}</select></label>
+    <label class="field">Genre<select data-bulk-field="genre"><option value="">Not detected</option>${genreOpts(m)}</select></label>
+    <label class="field">Year<input data-bulk-field="year" value="${esc(m.year||'')}" maxlength="4" inputmode="numeric" placeholder="Not detected"></label>
+    <label class="field full">Thumbnail (manual)<div class="field-row"><input data-bulk-cover type="text" value="${esc(q.coverUrl||'')}" placeholder="HTTPS image URL, or upload below"><label class="upload-button">Upload image<input data-bulk-cover-upload type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden></label></div><small>Never auto-generated. Empty uses the shared batch thumbnail or default cover.</small></label>
+   </div>
+   <div style="display:flex;gap:8px;margin-top:8px"><button type="button" class="button button-outline compact" data-bulk-remove>Remove</button><span class="faint" data-bulk-status>${esc(q.status||'')}</span></div>
+  </div>`;
+ }).join('');
+ list.querySelectorAll('[data-bulk-field]').forEach(input=>{
+  input.addEventListener('input',()=>{
+   const row=input.closest('[data-bulk-index]');if(!row)return;
+   const q=bulkQueue[Number(row.dataset.bulkIndex)];if(!q)return;
+   q.meta[input.dataset.bulkField]=input.value;
+  });
+ });
+ list.querySelectorAll('[data-bulk-cover]').forEach(input=>{
+  input.addEventListener('input',()=>{
+   const row=input.closest('[data-bulk-index]');if(!row)return;
+   const q=bulkQueue[Number(row.dataset.bulkIndex)];if(!q)return;
+   q.coverUrl=input.value.trim();q.coverUpload=null;
+  });
+ });
+ list.querySelectorAll('[data-bulk-cover-upload]').forEach(input=>{
+  input.addEventListener('change',async ()=>{
+   const file=input.files[0];if(!file)return;
+   const row=input.closest('[data-bulk-index]');if(!row)return;
+   const q=bulkQueue[Number(row.dataset.bulkIndex)];if(!q)return;
+   try{
+    const provider=selectedStorageProvider();if(!provider)throw new Error('Choose a storage provider first.');
+    showUploadProgress('Uploading thumbnail...');
+    const out=await uploadFile(file,'image',provider,document.getElementById('item-storage-path')?.value||'');
+    q.coverUpload={url:out.url,provider,objectId:out.objectId||''};q.coverUrl=out.url;
+    const urlInput=row.querySelector('[data-bulk-cover]');if(urlInput)urlInput.value=out.url;
+    notify('Thumbnail uploaded for this song.');
+   }catch(ex){notify(ex.message||'Thumbnail upload failed.')}
+   finally{hideUploadProgress();input.value=''}
+  });
+ });
+ list.querySelectorAll('[data-bulk-remove]').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+   const row=btn.closest('[data-bulk-index]');if(!row)return;
+   bulkQueue.splice(Number(row.dataset.bulkIndex),1);renderBulkQueue();
+  });
+ });
+}
+
+async function saveBulkQueue({publish:doPublish=false,err}={}){ /* bulk-save */
+ const provider=selectedStorageProvider();
+ if(!provider){error(err,'Choose Cloudflare R2 or Own Storage in Storage Destination before saving queued songs.');return false}
+ const destPath=sanitizeStoragePath(document.getElementById('item-storage-path')?.value||'',provider==='own'?'songs':'audio');
+ const batchCover=document.getElementById('item-batch-cover')?.value.trim()||'';
+ const loc=readPublishLocation();
+ let saved=0,updated=0;const failures=[];
+ try{
+  showUploadProgress('Uploading queued songs...');
+  for(const [i,q] of bulkQueue.entries()){
+   try{
+    setUploadProgress(Math.round(i/Math.max(1,bulkQueue.length)*100));
+    if(!q.meta.title||!q.meta.artist||!q.meta.movie)throw new Error(`"${q.file.name}" needs title, artist and movie — fill the blank fields before saving.`);
+    const out=await uploadFile(q.file,'audio',provider,destPath);
+    const coverUrl=q.coverUrl||batchCover||'';
+    const coverStorage=mediaStorageDetails(coverUrl,q.coverUpload||null,'','','',provider);
+    if(coverUrl&&coverStorage.provider!==provider)throw new Error(`Thumbnail for "${q.file.name}" must be uploaded to the selected provider or left empty.`);
+    let existing=null;
+    if(q.meta.hash)existing=draft.items.find(x=>x.mediaType==='song'&&x.sourceHash===q.meta.hash)||null;
+    if(!existing&&out.objectId)existing=draft.items.find(x=>x.mediaType==='song'&&x.audioObjectId===out.objectId&&x.audioStorageProvider===provider)||null;
+    if(!existing&&q.meta.existingMatches&&q.meta.existingMatches[0])existing=draft.items.find(x=>x.mediaType==='song'&&x.id===q.meta.existingMatches[0].id)||null;
+    const item={...(existing||{}),id:existing?.id||uuid(),sourceId:existing?.sourceId||'',name:q.meta.title,category:q.meta.language||'Tamil',description:existing?.description||'',streamUrl:out.url,originalUrl:existing?.originalUrl||'',coverUrl,audioStorageProvider:provider,audioObjectId:out.objectId||out.key||'',coverStorageProvider:coverStorage.provider,coverObjectId:coverStorage.objectId,lyrics:existing?.lyrics||'',mediaType:'song',format:'direct',enabled:true,featured:existing?!!existing.featured:false,featuredRank:existing?.featuredRank??100,testStatus:'admin-added',sourceNote:'Added via AI bulk upload; metadata reviewed by admin.',artist:q.meta.artist,movie:q.meta.movie,director:q.meta.director||'',singer:q.meta.singer||'',language:q.meta.language||'Tamil',genre:q.meta.genre||'Love',year:q.meta.year?Number(q.meta.year):null,decade:existing?.decade||'',duration:q.meta.duration||'',storagePath:destPath,sourceHash:q.meta.hash||existing?.sourceHash||''};
+    if(loc.sectionId)item.sectionId=loc.sectionId;else delete item.sectionId;
+    if(!Array.isArray(draft.customSections))draft.customSections=[];
+    for(const sec of draft.customSections){if(!Array.isArray(sec.itemIds))sec.itemIds=[];const inside=sec.itemIds.includes(item.id);if(sec.id===loc.sectionId&&!inside)sec.itemIds.push(item.id);if(sec.id!==loc.sectionId&&inside)sec.itemIds=sec.itemIds.filter(id=>id!==item.id)}
+    if(!Array.isArray(draft.movies))draft.movies=[];
+    for(const m of draft.movies){if(!Array.isArray(m.itemIds))m.itemIds=[];const inside=m.itemIds.includes(item.id);if(m.id===loc.movieId&&!inside)m.itemIds.push(item.id);if(m.id!==loc.movieId&&inside)m.itemIds=m.itemIds.filter(id=>id!==item.id)}
+    if(existing){draft.items[draft.items.findIndex(x=>x.id===existing.id)]=item;updated++}
+    else{draft.items.unshift(item);saved++}
+   }catch(ex){failures.push(ex.message||('Failed: '+q.file.name))}
+  }
+ }finally{hideUploadProgress()}
+ if(!saved&&!updated){error(err,failures.join(' '));return false}
+ markDirty();
+ const ok=await saveDraft(false);
+ if(!ok){error(err,'Files were uploaded but the draft could not be saved. Your library is unchanged — try Save again.');return false}
+ bulkQueue=[];renderBulkQueue();
+ renderOverview();renderLibrary();renderMovies();
+ if(failures.length)notify('Some files could not be saved: '+failures.join('; '));
+ if(doPublish){await publish();notify(`${saved} new song(s) published${updated?`, ${updated} updated`:''}.`)}
+ else notify(`${saved} song(s) saved to draft${updated?`, ${updated} updated (no duplicates)`:''}. Publish when ready.`);
+ return true;
+}
+/* bulk intake + destination wiring */
+document.getElementById('item-zip-upload')?.addEventListener('change',async e=>{
+ const zip=e.target.files[0];if(!zip)return;
+ try{
+  if(zip.size>250*1024*1024)throw new Error('ZIP is larger than 250 MB.');
+  showUploadProgress('Extracting songs from ZIP...');
+  const files=await extractZipAudioFiles(zip);
+  await addFilesToBulkQueue(files,'ZIP archive');
+ }catch(ex){error($('#item-error'),ex.message||'Could not read that ZIP.')}
+ finally{hideUploadProgress();e.target.value=''}
+});
+document.getElementById('item-audio-multi-upload')?.addEventListener('change',async e=>{
+ const files=[...e.target.files].filter(f=>AUDIO_EXT_RE.test(f.name)||/^audio\//.test(f.type||''));
+ if(files.length)await addFilesToBulkQueue(files,'selected songs');
+ e.target.value='';
+});
+document.getElementById('item-batch-cover-upload')?.addEventListener('change',async e=>{
+ const file=e.target.files[0];if(!file)return;
+ try{
+  const provider=selectedStorageProvider();if(!provider)throw new Error('Choose a storage provider in Storage Destination first.');
+  showUploadProgress('Uploading batch thumbnail...');
+  const out=await uploadFile(file,'image',provider,document.getElementById('item-storage-path')?.value||'');
+  document.getElementById('item-batch-cover').value=out.url;
+  notify('Batch thumbnail uploaded. Queued songs without their own thumbnail will use it.');
+ }catch(ex){notify(ex.message||'Batch thumbnail upload failed.')}
+ finally{hideUploadProgress();e.target.value=''}
+});
+document.getElementById('item-storage-provider-destination')?.addEventListener('change',()=>syncDestinationProvider('dest'));
+document.getElementById('item-storage-provider')?.addEventListener('change',()=>syncDestinationProvider('orig'));
+function relaxSingleSongRequired(){
+ // Bulk saves don't use the single-song Name/Category/Artist/Movie fields; don't
+ // let native validation silently block submission while a queue is present.
+ const relax=!!bulkQueue.length;
+ const nameEl=document.getElementById('item-name'),catEl=document.getElementById('item-category');
+ const artistEl=document.getElementById('item-artist'),movieEl=document.getElementById('item-movie');
+ if(nameEl)nameEl.required=!relax;
+ if(catEl)catEl.required=!relax;
+ if(artistEl)artistEl.required=!relax&&$('#item-type').value==='song'&&!editId;
+ if(movieEl)movieEl.required=!relax&&$('#item-type').value==='song'&&!editId;
+}
+document.getElementById('item-save-publish')?.addEventListener('click',()=>{
+ itemSaveAndPublish=true;
+ relaxSingleSongRequired();
+ document.getElementById('item-form').requestSubmit();
+});
+document.getElementById('item-save')?.addEventListener('click',()=>{itemSaveAndPublish=false;relaxSingleSongRequired()});
+
+$('#item-cover-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading thumbnail…');const out=await uploadFile(e.target.files[0],'image',provider,document.getElementById('item-storage-path')?.value||'');itemCoverUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-cover').value=out.url;$('#item-cover-preview').dataset.failed='';$('#item-cover-preview').src=out.url;notify('Thumbnail uploaded. Save this item to your draft.')}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
 $('#export-draft').addEventListener('click',()=>{const blob=new Blob([JSON.stringify(draft,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='tamilai-draft-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);notify('Draft exported. Back up uploaded files separately.')});
 $('#import-draft').addEventListener('change',async e=>{
  const file=e.target.files[0];if(!file)return;
@@ -1902,3 +2333,4 @@ document.addEventListener('keydown',e=>{
   readListenerFilters();
   renderListeners();
 });
+

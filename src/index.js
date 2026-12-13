@@ -3334,7 +3334,8 @@ async function handleUpload(request, env, url) {
 
     const formData = await request.formData();
     const file = formData.get('file');
-    const folder = formData.get('folder') || 'general';
+    const rawFolder = String(formData.get('folder') || 'general').replace(/\\/g, '/');
+    const folder = rawFolder.split('/').map(s => s.trim().replace(/[^a-zA-Z0-9._-]/g, '-')).filter(s => s && s !== '.' && s !== '..').slice(0, 6).join('/').slice(0, 120) || 'general';
     const requestedCategory = String(formData.get('category') || '');
 
     if (!file || file.size === 0) {
