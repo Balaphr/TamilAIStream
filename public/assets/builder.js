@@ -908,7 +908,7 @@ async function renderListeners(){
 /* =========================================================================
    Security centre (server-enforced bot/AI-crawler detection + controls)
    ========================================================================= */
-const securityFilters={q:'',level:'',action:'',category:'',source:'',limit:100};
+const securityFilters={q:'',level:'',action:'',category:'',source:'',scope:'all',limit:100};
 function securityQueryString(){
   const params=new URLSearchParams();
   for(const [k,v] of Object.entries(securityFilters)){if(v===''||v===null||v===undefined)continue;params.set(k,String(v))}
@@ -917,7 +917,7 @@ function securityQueryString(){
 function readSecurityFilters(){
   const host=$('#security-content');if(!host)return;
   const read=id=>{const el=host.querySelector(`#${id}`);return el?el.value.trim():''};
-  securityFilters.q=read('sf-q');securityFilters.level=read('sf-level');securityFilters.action=read('sf-action');securityFilters.category=read('sf-category');securityFilters.source=read('sf-source');
+  securityFilters.q=read('sf-q');securityFilters.level=read('sf-level');securityFilters.action=read('sf-action');securityFilters.category=read('sf-category');securityFilters.source=read('sf-source');securityFilters.scope=read('sf-scope')||'all';
 }
 function securityLevelBadge(level){
   if(level==='critical'||level==='high')return '<span class="badge-off">'+level+'</span>';
@@ -932,34 +932,69 @@ function securityDateTime(value){
 function securitySourceLabel(r){
   return r.sourceLabel||r.botLabel||r.sourceKind||r.botClass||'Browser / user';
 }
-function securitySearchPreview(r){
-  const searches=Array.isArray(r.recentSearches)?r.recentSearches:[];
-  if(!searches.length)return '<span class="faint">No captured search</span>';
+function securitySearchPreview(r,scope){
+  const searches=(Array.isArray(r.recentSearches)?r.recentSearches:[]).filter(s=>!s.scope||scope==='all'||s.scope===scope);
+  if(!searches.length)return '<span class="faint">No captured search in this scope</span>';
   return searches.slice(0,3).map(s=>`<span class="pill muted">${esc(s.q||'')}</span>`).join(' ');
 }
-function securityPathPreview(r){
-  const paths=Array.isArray(r.recentPaths)&&r.recentPaths.length?r.recentPaths:(Array.isArray(r.lastPaths)?r.lastPaths:[]);
+function securityPathPreview(r,scope){
+  const allPaths=Array.isArray(r.recentPaths)&&r.recentPaths.length?r.recentPaths:(Array.isArray(r.lastPaths)?r.lastPaths:[]);
+  const paths=allPaths.filter(p=>!p.scope||scope==='all'||p.scope===scope);
   if(!paths.length)return '<span class="faint">—</span>';
   return paths.slice(0,3).map(p=>`<div class="mono">${esc(p.method||'')} ${esc(p.path||'')}<small class="faint"> · ${esc(p.category||'')}</small></div>`).join('');
 }
-function securityActionButtons(r){
-  return (r.blocked
-    ? `<button type="button" class="button button-outline" data-security-unblock="${esc(r.ip)}">Unblock</button>`
-    : `<button type="button" class="button button-outline" data-security-block="${esc(r.ip)}">Block</button>`)
-    + (r.whitelisted
-    ? `<button type="button" class="button button-outline" data-security-unwhitelist="${esc(r.ip)}">Unwhitelist</button>`
-    : `<button type="button" class="button button-outline" data-security-whitelist="${esc(r.ip)}">Whitelist</button>`);
+function securityScopeStats(r,scope){
+  if(scope==='builder')return{requests:r.builderRequests||0,events:r.builderEvents||0,searches:r.builderSearchCount||0,blocked:r.builderBlocked===true,whitelisted:r.builderWhitelisted===true,lastSeen:r.builderLastSeen||0};
+  return{requests:r.websiteRequests||0,events:r.websiteEvents||0,searches:r.websiteSearchCount||0,blocked:r.websiteBlocked===true,whitelisted:r.websiteWhitelisted===true,lastSeen:r.websiteLastSeen||0};
+}
+function securityIpRows(rows,scope){
+  if(!rows.length)return `<tr><td colspan="6"><p class="empty-note">No ${esc(scope)} IPs tracked yet.</p></td></tr>`;
+  return rows.map(r=>{
+    const st=securityScopeStats(r,scope);
+    return `<tr>
+      <td><b>${esc(r.ip)}</b><small class="faint"> ${esc(r.country||'XX')}${r.asn?` · AS${esc(r.asn)}`:''}</small><div><small class="faint">First: ${esc(securityDateTime(r.firstSeenAt||r.firstSeen))}</small></div><div><small class="faint">Last (${esc(scope)}): ${esc(securityDateTime(st.lastSeen||r.lastSeenAt||r.lastSeen))} (${ago(st.lastSeen||r.lastSeen)})</small></div></td>
+      <td>${securityLevelBadge(r.level)}<small class="faint"> score ${r.score||0}</small></td>
+      <td><span class="pill ${r.botClass==='browser'?'muted':''}">${esc(r.sourceKind||r.botClass||'browser')}</span><div><small>${esc(securitySourceLabel(r))}</small></div><div><small class="faint">${esc(r.ua||'')}</small></div></td>
+      <td>${st.requests}<small class="faint"> ${esc(scope)} req · ${st.events} events</small><div><small class="faint">Searches (${esc(scope)}): ${st.searches}${r.lastSearchAt?` · last ${ago(r.lastSearchAt)}`:''}</small></div><div>${securitySearchPreview(r,scope)}</div></td>
+      <td>${securityPathPreview(r,scope)}<div><small class="faint">Last category: ${esc(r.lastCategory||'—')}</small></div></td>
+      <td><div class="row-actions">${st.whitelisted?'<span class="badge-live">Whitelisted</span>':st.blocked?'<span class="badge-off">Blocked</span>':'<span class="pill muted">Watching</span>'}${securityActionButtons(r,scope)}</div></td>
+    </tr>`;
+  }).join('');
+}
+function securityScopeCard(title,subtitle,summary,rows,scope){
+  const blockedLabel=scope==='builder'?'Builder':'Website';
+  return `<div class="design-panel"><div class="panel-top"><div><h2>${esc(title)}</h2><p>${subtitle}</p></div><span class="pill">${esc(summary.trackedIps||0)} IPs</span></div>
+    <div class="stats-grid">
+      <div class="stat"><div class="stat-top"><span>Requests</span>${icon('radio')}</div><strong>${summary.requests||0}</strong><small>${blockedLabel} traffic</small></div>
+      <div class="stat"><div class="stat-top"><span>Blocked IPs</span>${icon('lock')}</div><strong>${summary.blockedIps||0}</strong><small>${summary.blocked||0} blocked requests</small></div>
+      <div class="stat"><div class="stat-top"><span>Suspicious IPs</span>${icon('eye')}</div><strong>${summary.suspiciousIps||0}</strong><small>risk score ≥ 25</small></div>
+      <div class="stat"><div class="stat-top"><span>Searches</span>${icon('search')}</div><strong>${summary.searches||0}</strong><small>captured in this scope</small></div>
+    </div>
+    <div class="table-scroll"><table class="listener-table"><thead><tr><th>IP · COUNTRY · FIRST/LAST SEEN</th><th>RISK</th><th>SOURCE (normalised)</th><th>SEARCHES &amp; ACTIVITY</th><th>RECENT ENDPOINTS</th><th>CONTROLS</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </div>`;
+}
+function securityActionButtons(r,scope){
+  const blocked=scope==='builder'?r.builderBlocked:r.websiteBlocked;
+  const whitelisted=scope==='builder'?r.builderWhitelisted:r.websiteWhitelisted;
+  return (blocked
+    ? `<button type="button" class="button button-outline" data-security-unblock="${esc(r.ip)}" data-security-scope="${esc(scope)}">Unblock ${esc(scope)}</button>`
+    : `<button type="button" class="button button-outline" data-security-block="${esc(r.ip)}" data-security-scope="${esc(scope)}">Block ${esc(scope)}</button>`)
+    + (whitelisted
+    ? `<button type="button" class="button button-outline" data-security-unwhitelist="${esc(r.ip)}" data-security-scope="${esc(scope)}">Unwhitelist</button>`
+    : `<button type="button" class="button button-outline" data-security-whitelist="${esc(r.ip)}" data-security-scope="${esc(scope)}">Whitelist</button>`);
 }
 function bindSecurityActions(host){
   const bind=(sel,url,makeBody,msg)=>host.querySelectorAll(sel).forEach(btn=>btn.addEventListener('click',async()=>{
-    const ip=btn.dataset[Object.keys(btn.dataset)[0]];btn.disabled=true;
-    try{await api(url,{method:'POST',body:makeBody(ip)});notify(msg)}
+    const ip=btn.dataset.securityBlock||btn.dataset.securityUnblock||btn.dataset.securityWhitelist||btn.dataset.securityUnwhitelist||'';
+    const scope=btn.dataset.securityScope||securityFilters.scope||'website';
+    btn.disabled=true;
+    try{await api(url,{method:'POST',body:makeBody(ip,scope)});notify(msg)}
     catch(err){notify(err.message)}finally{renderSecurity()}
   }));
-  bind('[data-security-block]','/api/admin/security/block',ip=>({ip,reason:'Blocked by administrator from Security centre'}),'IP blocked.');
-  bind('[data-security-unblock]','/api/admin/security/unblock',ip=>({ip}),'IP unblocked.');
-  bind('[data-security-whitelist]','/api/admin/security/whitelist',ip=>({ip,whitelisted:true}),'IP whitelisted.');
-  bind('[data-security-unwhitelist]','/api/admin/security/whitelist',ip=>({ip,whitelisted:false}),'IP removed from whitelist.');
+  bind('[data-security-block]','/api/admin/security/block',(ip,scope)=>({ip,scope,reason:'Blocked by administrator from Security centre'}),'IP blocked for selected scope.');
+  bind('[data-security-unblock]','/api/admin/security/unblock',(ip,scope)=>({ip,scope}),'IP unblocked for selected scope.');
+  bind('[data-security-whitelist]','/api/admin/security/whitelist',(ip,scope)=>({ip,scope,whitelisted:true}),'IP whitelisted for selected scope.');
+  bind('[data-security-unwhitelist]','/api/admin/security/whitelist',(ip,scope)=>({ip,scope,whitelisted:false}),'IP removed from scoped whitelist.');
 }
 async function renderSecurity(){
   const host=$('#security-content');if(!host)return;
@@ -991,15 +1026,10 @@ async function renderSecurity(){
       <td>${ev.action==='blocked'?'<span class="badge-off">Blocked</span>':ev.action==='challenged'?'<span class="pill">Rate-limited</span>':'<span class="pill muted">Logged</span>'}</td>
     </tr>`).join('')
     :'<tr><td colspan="7"><p class="empty-note">No suspicious activity recorded yet. Scrapers, bot tools and API abuse will appear here live.</p></td></tr>';
-  const ipRows=(dash.ips||[]).length?(dash.ips||[]).map(r=>`<tr>
-      <td><b>${esc(r.ip)}</b><small class="faint"> ${esc(r.country||'XX')}${r.asn?` · AS${esc(r.asn)}`:''}</small><div><small class="faint">First: ${esc(securityDateTime(r.firstSeenAt||r.firstSeen))}</small></div><div><small class="faint">Last: ${esc(securityDateTime(r.lastSeenAt||r.lastSeen))} (${ago(r.lastSeen)})</small></div></td>
-      <td>${securityLevelBadge(r.level)}<small class="faint"> score ${r.score||0}</small></td>
-      <td><span class="pill ${r.botClass==='browser'?'muted':''}">${esc(r.sourceKind||r.botClass||'browser')}</span><div><small>${esc(securitySourceLabel(r))}</small></div><div><small class="faint">${esc(r.ua||'')}</small></div></td>
-      <td>${r.requests||0}<small class="faint"> req · ${r.events||0} events</small><div><small class="faint">Searches: ${r.searchCount||0}${r.lastSearchAt?` · last ${ago(r.lastSearchAt)}`:''}</small></div><div>${securitySearchPreview(r)}</div></td>
-      <td>${securityPathPreview(r)}<div><small class="faint">Last category: ${esc(r.lastCategory||'—')}</small></div></td>
-      <td><div class="row-actions">${r.whitelisted?'<span class="badge-live">Whitelisted</span>':r.blocked?'<span class="badge-off">Blocked</span>':'<span class="pill muted">Watching</span>'}${securityActionButtons(r)}</div></td>
-    </tr>`).join('')
-    :'<tr><td colspan="6"><p class="empty-note">No tracked IPs yet.</p></td></tr>';
+  const websiteSummary=s.website||{};
+  const builderSummary=s.builder||{};
+  const websiteRows=securityIpRows(dash.websiteIps||[],'website');
+  const builderRows=securityIpRows(dash.builderIps||[],'builder');
   host.innerHTML=`
     <div class="stats-grid">${cards.map(([label,value,sub,ic])=>`<div class="stat"><div class="stat-top"><span>${label}</span>${icon(ic)}</div><strong>${value}</strong><small>${sub}</small></div>`).join('')}</div>
     <div class="design-panel"><div class="panel-top"><div><h2>Recent security events</h2><p>Every suspicious request the server detected — with the evidence used. AI-crawler labels are <b>self-declared user-agents only</b>: IP/UA alone cannot prove which service sent a request, so they are scored, not assumed malicious.</p></div><span class="faint">${dash.eventsTotal||0} matching</span></div>
@@ -1009,13 +1039,13 @@ async function renderSecurity(){
         <select id="sf-action"><option value="">Any action</option>${['blocked','challenged','logged'].map(a=>`<option value="${a}" ${securityFilters.action===a?'selected':''}>${a}</option>`).join('')}</select>
         <select id="sf-category"><option value="">Any category</option>${['streaming-media','admin-api','api','guest-access','listeners','analytics','user-api'].map(c=>`<option value="${c}" ${securityFilters.category===c?'selected':''}>${c}</option>`).join('')}</select>
         <select id="sf-source"><option value="">Any source</option>${[['ai','AI-claimed'],['search','Search bots'],['scraper','Scrapers / unknown automation'],['browser','Browsers'],['googlebot','Googlebot claim'],['gptbot-claimed','GPTBot claim'],['claude-claimed','Claude claim']].map(([v,l])=>`<option value="${v}" ${securityFilters.source===v?'selected':''}>${l}</option>`).join('')}</select>
+        <select id="sf-scope"><option value="all">All scopes</option>${[['website','Website only'],['builder','Builder only']].map(([v,l])=>`<option value="${v}" ${securityFilters.scope===v?'selected':''}>${l}</option>`).join('')}</select>
         <button type="button" class="button button-primary" data-security-apply>Apply filters</button>
       </div>
       <div class="table-scroll"><table class="listener-table"><thead><tr><th>WHEN</th><th>SOURCE IP</th><th>THREAT</th><th>CLIENT</th><th>REQUEST</th><th>REASON</th><th>ACTION</th></tr></thead><tbody>${eventRows}</tbody></table></div>
     </div>
-    <div class="design-panel"><div class="panel-top"><div><h2>Tracked IPs — detailed monitoring</h2><p>Highest-risk sources first. Each row shows the verified source signals available for that IP: country, ASN, classified source (browser / search bot / self-declared AI crawler / scraper tool), first &amp; last seen date-time, captured searches, recent endpoints, request counts and threat level. Block confirmed abuse, whitelist legitimate services.</p></div></div>
-      <div class="table-scroll"><table class="listener-table"><thead><tr><th>IP · COUNTRY · FIRST/LAST SEEN</th><th>RISK</th><th>SOURCE (normalised)</th><th>SEARCHES &amp; ACTIVITY</th><th>RECENT ENDPOINTS</th><th>CONTROLS</th></tr></thead><tbody>${ipRows}</tbody></table></div>
-    </div>
+    ${securityScopeCard('Website Security — public traffic','Songs, FM, media streaming, public APIs, guest/search/listeners traffic and search/AI/scraper sources. Block/Unblock/Whitelist here affects <b>website playback and public APIs only</b> — never Builder or admin access.',websiteSummary,websiteRows,'website')}
+    ${securityScopeCard('Builder Security — private admin traffic','Builder pages, /api/admin/*, admin login/session flows, unpublished/private data probing and credential abuse. Block/Unblock/Whitelist here affects <b>Builder/admin access only</b> — it never stops normal website listening.',builderSummary,builderRows,'builder')}
     <p class="fine-print">Protection is enforced in the Worker before routing: blocklisted IPs get 403, abusive automation is rate-limited then auto-blocked, and flagged clients must present a short-lived signed token (10 min) for audio. Legitimate browsers, members, admins and search bots are never impeded. FM streams are third-party URLs and are protected at the detection layer. This log records only security evidence (IP, country, ASN, user-agent, path) — no unrelated personal data.</p>`;
   bindImages(host);
   bindSecurityActions(host);

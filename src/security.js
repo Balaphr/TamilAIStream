@@ -76,6 +76,18 @@ function ensureState(raw) {
     row.searchCount = Number(row.searchCount) || row.recentSearches.length || 0;
     row.lastSearchAt = Number(row.lastSearchAt) || 0;
     row.lastCategory = row.lastCategory || '';
+    row.websiteBlocked = row.websiteBlocked === true || (row.websiteBlocked === undefined && row.blocked === true);
+    row.builderBlocked = row.builderBlocked === true || (row.builderBlocked === undefined && row.blocked === true);
+    row.websiteWhitelisted = row.websiteWhitelisted === true || (row.websiteWhitelisted === undefined && row.whitelisted === true);
+    row.builderWhitelisted = row.builderWhitelisted === true || (row.builderWhitelisted === undefined && row.whitelisted === true);
+    row.websiteRequests = Number(row.websiteRequests) || 0;
+    row.builderRequests = Number(row.builderRequests) || 0;
+    row.websiteEvents = Number(row.websiteEvents) || 0;
+    row.builderEvents = Number(row.builderEvents) || 0;
+    row.websiteSearchCount = Number(row.websiteSearchCount) || 0;
+    row.builderSearchCount = Number(row.builderSearchCount) || 0;
+    row.websiteLastSeen = Number(row.websiteLastSeen) || 0;
+    row.builderLastSeen = Number(row.builderLastSeen) || 0;
     row.sourceKind = row.sourceKind || sourceKindFor(row.botClass || 'browser', row.botLabel || '');
     row.sourceLabel = row.sourceLabel || row.botLabel || sourceLabelFor(row.sourceKind);
   }
@@ -271,6 +283,137 @@ function categoryOf(pathname) {
   return 'website';
 }
 
+function scopeOf(pathname) {
+  const p = String(pathname || '');
+  if (
+    p.startsWith('/api/admin/')
+    || p === '/builder'
+    || p === '/builder.html'
+    || p.startsWith('/builder/')
+    || p === '/admin.html'
+    || p === '/admin-upload.html'
+    || p === '/admin-login.html'
+    || p === '/dashboard.html'
+  ) return 'builder';
+  if (
+    p.startsWith('/api/media/')
+    || p.startsWith('/api/site')
+    || p.startsWith('/api/guest/')
+    || p.startsWith('/api/listeners/')
+    || p.startsWith('/api/analytics')
+    || p.startsWith('/api/user/')
+    || p.startsWith('/api/manifest')
+    || p.startsWith('/api/help')
+    || p === '/'
+    || p === '/index.html'
+    || p === '/login.html'
+    || p.startsWith('/assets/')
+  ) return 'website';
+  return 'website';
+}
+
+function emptyScopeStats() {
+  return {
+    website: { requests: 0, events: 0, blocked: 0, challenged: 0, aiClaimed: 0, scrapers: 0, apiAbuse: 0, mediaProtected: 0, adminProbes: 0, searches: 0, ips: {} },
+    builder: { requests: 0, events: 0, blocked: 0, challenged: 0, aiClaimed: 0, scrapers: 0, apiAbuse: 0, mediaProtected: 0, adminProbes: 0, searches: 0, ips: {} },
+  };
+}
+
+function scopedIpRow(scopeStats, scope, ip) {
+  if (!scopeStats[scope].ips[ip]) {
+    scopeStats[scope].ips[ip] = {
+      ip, requests: 0, events: 0, blocked: 0, challenged: 0, searches: 0,
+      firstSeen: 0, lastSeen: 0,
+    };
+  }
+  return scopeStats[scope].ips[ip];
+}
+
+function ensureScopeStats(state) {
+  if (!state.scopes || typeof state.scopes !== 'object') state.scopes = emptyScopeStats();
+  for (const scope of ['website', 'builder']) {
+    if (!state.scopes[scope] || typeof state.scopes[scope] !== 'object') state.scopes[scope] = emptyScopeStats()[scope];
+    for (const key of Object.keys(emptyScopeStats()[scope])) {
+      if (state.scopes[scope][key] === undefined) state.scopes[scope][key] = emptyScopeStats()[scope][key];
+    }
+    if (!state.scopes[scope].ips || typeof state.scopes[scope].ips !== 'object') state.scopes[scope].ips = {};
+  }
+  return state.scopes;
+}
+
+function recordScopedActivity(state, scope, ip, now, category, action, botClass, searchCount) {
+  const scopes = ensureScopeStats(state);
+  const bucket = scopes[scope];
+  const row = scopedIpRow(scopes, scope, ip);
+  bucket.requests++;
+  row.requests++;
+  if (!row.firstSeen) row.firstSeen = now;
+  row.lastSeen = now;
+  bucket.searches += searchCount || 0;
+  row.searches += searchCount || 0;
+  if (action && action !== 'allowed') {
+    bucket.events++;
+    row.events++;
+    if (action === 'blocked') { bucket.blocked++; row.blocked++; }
+    if (action === 'challenged') { bucket.challenged++; row.challenged++; }
+    if (botClass === 'ai-crawler-claimed') bucket.aiClaimed++;
+    if (botClass === 'scraper-tool' || botClass === 'unknown-automated') bucket.scrapers++;
+    if (category === 'admin-api' || category === 'api') bucket.apiAbuse++;
+    if (category === 'streaming-media') bucket.mediaProtected++;
+    if (category === 'admin-api') bucket.adminProbes++;
+  }
+}
+
+function scopeSummary(state, scope, liveIps) {
+  const scopes = ensureScopeStats(state);
+  const bucket = scopes[scope];
+  const scopedRows = Object.values(bucket.ips || {});
+  const globalRows = scope === 'builder'
+    ? liveIps.filter(r => r.builderRequests > 0)
+    : liveIps.filter(r => r.websiteRequests > 0);
+  const blockedKey = scope === 'builder' ? 'builderBlocked' : 'websiteBlocked';
+  const whitelistKey = scope === 'builder' ? 'builderWhitelisted' : 'websiteWhitelisted';
+  return {
+    ...bucket,
+    ips: undefined,
+    trackedIps: scopedRows.length,
+    suspiciousIps: globalRows.filter(r => (r.score || 0) >= 25).length,
+    blockedIps: globalRows.filter(r => r[blockedKey] === true).length,
+    whitelistedIps: globalRows.filter(r => r[whitelistKey] === true).length,
+    aiClaimedEvents: bucket.aiClaimed,
+  };
+}
+
+function isScopedBlocked(row, scope) {
+  return scope === 'builder' ? row.builderBlocked === true : row.websiteBlocked === true;
+}
+
+function isScopedWhitelisted(row, scope) {
+  return scope === 'builder' ? row.builderWhitelisted === true : row.websiteWhitelisted === true;
+}
+
+function syncLegacyScopeFlags(row) {
+  row.blocked = row.websiteBlocked === true || row.builderBlocked === true;
+  row.whitelisted = row.websiteWhitelisted === true || row.builderWhitelisted === true;
+  if (!row.blocked) row.blockReason = '';
+}
+
+function matchesScopeFilter(rowOrEvent, scope, scopeStats) {
+  if (!scope || scope === 'all') return true;
+  if (rowOrEvent && rowOrEvent.scope) return rowOrEvent.scope === scope;
+  const ip = rowOrEvent && rowOrEvent.ip;
+  if (!ip || !scopeStats || !scopeStats[scope] || !scopeStats[scope].ips) return false;
+  return Boolean(scopeStats[scope].ips[ip]);
+}
+
+function matchesAllowedScopeIp(row, scope, scopeStats) {
+  switch (scope) {
+    case 'website': return row.websiteRequests > 0 || Boolean(scopeStats.website.ips[row.ip]);
+    case 'builder': return row.builderRequests > 0 || Boolean(scopeStats.builder.ips[row.ip]);
+    default: return true;
+  }
+}
+
 function ipRow(state, ip, cls, now) {
   let row = state.ips[ip];
   if (!row) {
@@ -280,6 +423,9 @@ function ipRow(state, ip, cls, now) {
       sourceLabel: sourceLabelFor(sourceKindFor(cls.botClass, cls.botLabel), cls.botLabel),
       ua: cls.ua, firstSeen: now, lastSeen: now, requests: 0, events: 0,
       searchCount: 0, lastSearchAt: 0, recentSearches: [], recentPaths: [], lastPaths: [], lastCategory: '',
+      websiteBlocked: false, builderBlocked: false, websiteWhitelisted: false, builderWhitelisted: false,
+      websiteRequests: 0, builderRequests: 0, websiteEvents: 0, builderEvents: 0,
+      websiteSearchCount: 0, builderSearchCount: 0, websiteLastSeen: 0, builderLastSeen: 0,
       score: 0, level: 'low', blocked: false, blockReason: '', whitelisted: false,
       minute: minuteKey(now), minuteApi: 0, minuteAdmin: 0, mediaKeys: [],
     };
@@ -357,7 +503,11 @@ export async function securityGate(request, env, url, ctx) {
     const row = ipRow(state, ip, cls, now);
     row.requests++;
     const category = categoryOf(url.pathname);
+    const scope = scopeOf(url.pathname);
     row.lastCategory = category;
+    if (scope === 'builder') { row.builderRequests = (row.builderRequests || 0) + 1; row.builderLastSeen = now; }
+    else { row.websiteRequests = (row.websiteRequests || 0) + 1; row.websiteLastSeen = now; }
+    recordScopedActivity(state, scope, ip, now, category, null, cls.botClass, 0);
     const safePath = url.pathname.slice(0, 200);
     row.recentPaths.unshift({ ts: now, method: (request.method || 'GET').slice(0, 10), path: safePath, category });
     if (row.recentPaths.length > MAX_RECENT_PATHS_PER_IP) row.recentPaths.length = MAX_RECENT_PATHS_PER_IP;
@@ -365,9 +515,15 @@ export async function securityGate(request, env, url, ctx) {
     const searchQueries = await extractSearchQueries(request, url).catch(() => []);
     if (searchQueries.length) {
       row.searchCount = (row.searchCount || 0) + searchQueries.length;
+      if (scope === 'builder') row.builderSearchCount = (row.builderSearchCount || 0) + searchQueries.length;
+      else row.websiteSearchCount = (row.websiteSearchCount || 0) + searchQueries.length;
+      const scopesNow = ensureScopeStats(state);
+      const scopedRow = scopedIpRow(scopesNow, scope, ip);
+      scopedRow.searches += searchQueries.length;
+      scopesNow[scope].searches += searchQueries.length;
       row.lastSearchAt = now;
       for (const q of searchQueries) {
-        row.recentSearches.unshift({ q, ts: now });
+        row.recentSearches.unshift({ q, ts: now, scope });
         if (row.recentSearches.length > MAX_RECENT_SEARCHES_PER_IP) row.recentSearches.length = MAX_RECENT_SEARCHES_PER_IP;
       }
     }
@@ -382,14 +538,20 @@ export async function securityGate(request, env, url, ctx) {
       ua: cls.ua, botClass: cls.botClass, botLabel: cls.botLabel,
       sourceKind, sourceLabel: sourceLabelFor(sourceKind, cls.botLabel),
       botScore: cls.botScore, path: safePath,
-      method: request.method, category,
+      method: request.method, category, scope,
       searches: searchQueries,
     };
 
-    // 1) Hard blocklist — always enforced (whitelist wins over auto rules).
-    if (row.blocked && !row.whitelisted) {
-      const ev = { ...baseEv, level: 'critical', reason: row.blockReason || 'IP blocklisted by administrator or auto-block', action: 'blocked' };
+    // 1) Hard blocklist for THIS scope only. A Website block never locks the
+    // administrator out of Builder, and a Builder block never stops normal
+    // website listening. Whitelist for this scope wins over auto rules.
+    if (isScopedBlocked(row, scope) && !isScopedWhitelisted(row, scope)) {
+      const ev = { ...baseEv, level: 'critical', reason: row.blockReason || ('IP blocklisted for ' + scope + ' scope by administrator or auto-block'), action: 'blocked' };
       await recordEvent(env, state, log, ev);
+      recordScopedActivity(state, scope, ip, now, category, 'blocked', cls.botClass, searchQueries.length);
+      if (scope === 'builder') row.builderEvents = (row.builderEvents || 0) + 1;
+      else row.websiteEvents = (row.websiteEvents || 0) + 1;
+      syncLegacyScopeFlags(row);
       state.updatedAt = now;
       const writes = [writeJSON(env, STATE_KEY, state), writeJSON(env, LOG_KEY, log)];
       if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.all(writes)); else await Promise.all(writes);
@@ -443,18 +605,27 @@ export async function securityGate(request, env, url, ctx) {
       return null;
     }
 
-    // 3) Auto-block at critical score (never for whitelist/search bots).
-    const canAutoBlock = !row.whitelisted && cls.botClass !== 'known-search-bot' && row.score >= AUTO_BLOCK_SCORE;
+    // 3) Auto-block at critical score — scoped to the surface being accessed.
+    // A fresh signal must fire THIS request (`reason` set): a pre-existing
+    // high score from the other scope's abuse must never newly block here.
+    const scopedWhitelisted = isScopedWhitelisted(row, scope);
+    const canAutoBlock = !scopedWhitelisted && cls.botClass !== 'known-search-bot' && row.score >= AUTO_BLOCK_SCORE && !!reason;
     let action = 'logged';
     if (canAutoBlock) {
-      row.blocked = true;
-      row.blockReason = 'Auto-blocked: ' + (reason || 'repeated abuse');
+      if (scope === 'builder') row.builderBlocked = true;
+      else row.websiteBlocked = true;
+      row.blockReason = 'Auto-blocked (' + scope + '): ' + (reason || 'repeated abuse');
+      syncLegacyScopeFlags(row);
       action = 'blocked';
-    } else if (row.score >= 60 && !row.whitelisted && cls.botClass !== 'known-search-bot') {
+    } else if (row.score >= 60 && !!reason && !scopedWhitelisted && cls.botClass !== 'known-search-bot') {
       action = 'challenged';
     }
     const ev = { ...baseEv, level: row.level, reason: reason || 'Suspicious automation pattern', action };
     await recordEvent(env, state, log, ev);
+    recordScopedActivity(state, scope, ip, now, category, action, cls.botClass, 0);
+    if (scope === 'builder') row.builderEvents = (row.builderEvents || 0) + 1;
+    else row.websiteEvents = (row.websiteEvents || 0) + 1;
+    syncLegacyScopeFlags(row);
     if (Object.keys(state.ips).length > MAX_IPS) {
       const sorted = Object.entries(state.ips).sort((a, b) => (a[1].lastSeen || 0) - (b[1].lastSeen || 0));
       for (const [k] of sorted.slice(0, Object.keys(state.ips).length - MAX_IPS)) delete state.ips[k];
@@ -538,6 +709,8 @@ export async function handleSecurityDashboardGet(env, url) {
     const action = (params.get('action') || '').toLowerCase();
     const category = (params.get('category') || '').toLowerCase();
     const source = (params.get('source') || '').toLowerCase();
+    const requestedScope = (params.get('scope') || 'all').toLowerCase();
+    const scope = ['website', 'builder'].includes(requestedScope) ? requestedScope : 'all';
     const limit = Math.min(500, Math.max(1, Number(params.get('limit')) || 100));
 
     const [stateRaw, logRaw] = await Promise.all([
@@ -560,6 +733,8 @@ export async function handleSecurityDashboardGet(env, url) {
       if (source === 'scraper') return e.botClass === 'scraper-tool' || e.botClass === 'unknown-automated';
       return kind === source || e.botClass === source;
     });
+    const scopes = ensureScopeStats(state);
+    if (scope !== 'all') events = events.filter(e => matchesScopeFilter(e, scope, scopes));
 
     const ips = Object.values(state.ips)
       .map(r => {
@@ -572,17 +747,30 @@ export async function handleSecurityDashboardGet(env, url) {
           lastSeenAt: r.lastSeen ? new Date(r.lastSeen).toISOString() : '',
           requests: r.requests || 0, events: r.events || 0, score: r.score || 0, level: r.level || 'low',
           searchCount: r.searchCount || 0,
+          websiteSearchCount: r.websiteSearchCount || 0,
+          builderSearchCount: r.builderSearchCount || 0,
           lastSearchAt: r.lastSearchAt || 0,
           lastSearchAtIso: r.lastSearchAt ? new Date(r.lastSearchAt).toISOString() : '',
           recentSearches: (r.recentSearches || []).slice(0, MAX_RECENT_SEARCHES_PER_IP),
           recentPaths: (r.recentPaths || r.lastPaths || []).slice(0, MAX_RECENT_PATHS_PER_IP),
           lastPaths: (r.lastPaths || r.recentPaths || []).slice(0, MAX_RECENT_PATHS_PER_IP),
           lastCategory: r.lastCategory || '',
+          websiteRequests: r.websiteRequests || 0,
+          builderRequests: r.builderRequests || 0,
+          websiteEvents: r.websiteEvents || 0,
+          builderEvents: r.builderEvents || 0,
+          websiteLastSeen: r.websiteLastSeen || 0,
+          builderLastSeen: r.builderLastSeen || 0,
+          websiteBlocked: r.websiteBlocked === true,
+          builderBlocked: r.builderBlocked === true,
+          websiteWhitelisted: r.websiteWhitelisted === true,
+          builderWhitelisted: r.builderWhitelisted === true,
           blocked: !!r.blocked, blockReason: r.blockReason || '', whitelisted: !!r.whitelisted,
           online: now - (r.lastSeen || 0) <= 5 * 60000,
         };
       })
       .filter(r => {
+        if (scope !== 'all' && !matchesScopeFilter(r, scope, scopes)) return false;
         if (!source) return true;
         if (source === 'ai') return r.botClass === 'ai-crawler-claimed';
         if (source === 'search') return r.botClass === 'known-search-bot';
@@ -595,30 +783,64 @@ export async function handleSecurityDashboardGet(env, url) {
     return json({
       ok: true,
       updatedAt: now,
-      summary: { ...state.totals, aiClaimedEvents: aiEvents, suspiciousIps: ips.filter(i => i.score >= 25).length, blockedIps: ips.filter(i => i.blocked).length, whitelistedIps: ips.filter(i => i.whitelisted).length },
+      summary: {
+        ...state.totals,
+        aiClaimedEvents: aiEvents,
+        suspiciousIps: ips.filter(i => i.score >= 25).length,
+        blockedIps: ips.filter(i => i.blocked).length,
+        whitelistedIps: ips.filter(i => i.whitelisted).length,
+        website: scopeSummary(state, 'website', ips),
+        builder: scopeSummary(state, 'builder', ips),
+      },
       events: events.slice(0, limit),
       eventsTotal: events.length,
       ips,
-      filters: { q, level, action, category, source, limit },
+      websiteIps: ips.filter(r => r.websiteRequests > 0 || matchesAllowedScopeIp(r, 'website', scopes)),
+      builderIps: ips.filter(r => r.builderRequests > 0 || matchesAllowedScopeIp(r, 'builder', scopes)),
+      filters: { q, level, action, category, source, scope, limit },
     });
   } catch (e) {
     return json({ error: e.message || 'Could not load security dashboard.' }, 500);
   }
 }
 
+function requestedScope(body) {
+  const s = body && typeof body.scope === 'string' ? body.scope.toLowerCase() : '';
+  return s === 'builder' || s === 'website' ? s : 'website';
+}
+
 async function mutateIp(env, body, mutate) {
   const ip = body && typeof body.ip === 'string' ? body.ip.trim().slice(0, 64) : '';
   if (!ip) return json({ error: 'ip is required.' }, 400);
+  const scope = requestedScope(body);
   const state = ensureState(await readJSON(env, STATE_KEY, null));
   const now = Date.now();
   let row = state.ips[ip];
   if (!row) {
-    row = state.ips[ip] = { ip, country: 'XX', asn: '', botClass: 'browser', botLabel: '', ua: '', firstSeen: now, lastSeen: now, requests: 0, events: 0, score: 0, level: 'low', blocked: false, blockReason: '', whitelisted: false, minute: minuteKey(now), minuteApi: 0, minuteAdmin: 0, mediaKeys: [] };
+    row = state.ips[ip] = {
+      ip, country: 'XX', asn: '', botClass: 'browser', botLabel: '', sourceKind: 'browser', sourceLabel: 'Browser / user',
+      ua: '', firstSeen: now, lastSeen: now, requests: 0, events: 0,
+      searchCount: 0, lastSearchAt: 0, recentSearches: [], recentPaths: [], lastPaths: [], lastCategory: '',
+      websiteBlocked: false, builderBlocked: false, websiteWhitelisted: false, builderWhitelisted: false,
+      websiteRequests: 0, builderRequests: 0, websiteEvents: 0, builderEvents: 0,
+      websiteSearchCount: 0, builderSearchCount: 0, websiteLastSeen: 0, builderLastSeen: 0,
+      score: 0, level: 'low', blocked: false, blockReason: '', whitelisted: false,
+      minute: minuteKey(now), minuteApi: 0, minuteAdmin: 0, mediaKeys: [],
+    };
   }
-  mutate(row);
+  mutate(row, scope);
+  syncLegacyScopeFlags(row);
   state.updatedAt = now;
   await writeJSON(env, STATE_KEY, state);
-  return json({ ok: true, ip, blocked: !!row.blocked, whitelisted: !!row.whitelisted, score: row.score || 0 });
+  return json({
+    ok: true, ip, scope,
+    blocked: !!row.blocked, whitelisted: !!row.whitelisted,
+    websiteBlocked: row.websiteBlocked === true,
+    builderBlocked: row.builderBlocked === true,
+    websiteWhitelisted: row.websiteWhitelisted === true,
+    builderWhitelisted: row.builderWhitelisted === true,
+    score: row.score || 0,
+  });
 }
 
 export async function handleSecurityBlockPost(request, env) {
@@ -626,7 +848,14 @@ export async function handleSecurityBlockPost(request, env) {
     if (!env.MEDIA_BUCKET) return json({ error: 'Storage is not configured.' }, 500);
     const body = await request.json().catch(() => null);
     const reason = body && typeof body.reason === 'string' ? body.reason.slice(0, 200) : 'Blocked by administrator';
-    return mutateIp(env, body, (row) => { row.blocked = true; row.whitelisted = false; row.blockReason = reason; row.score = Math.max(row.score || 0, AUTO_BLOCK_SCORE); row.level = 'critical'; });
+    return mutateIp(env, body, (row, scope) => {
+      if (scope === 'builder') { row.builderBlocked = true; row.builderWhitelisted = false; }
+      else { row.websiteBlocked = true; row.websiteWhitelisted = false; }
+      row.blockReason = reason;
+      // NOTE: do not inflate behavioural score to AUTO_BLOCK_SCORE here — the
+      // scoped blocked flag alone drives enforcement for this scope only.
+      row.level = 'critical';
+    });
   } catch (e) { return json({ error: e.message || 'Could not block IP.' }, 500); }
 }
 
@@ -634,7 +863,12 @@ export async function handleSecurityUnblockPost(request, env) {
   try {
     if (!env.MEDIA_BUCKET) return json({ error: 'Storage is not configured.' }, 500);
     const body = await request.json().catch(() => null);
-    return mutateIp(env, body, (row) => { row.blocked = false; row.blockReason = ''; row.score = 0; row.level = 'low'; });
+    return mutateIp(env, body, (row, scope) => {
+      if (scope === 'builder') row.builderBlocked = false;
+      else row.websiteBlocked = false;
+      row.score = 0;
+      row.level = 'low';
+    });
   } catch (e) { return json({ error: e.message || 'Could not unblock IP.' }, 500); }
 }
 
@@ -643,7 +877,10 @@ export async function handleSecurityWhitelistPost(request, env) {
     if (!env.MEDIA_BUCKET) return json({ error: 'Storage is not configured.' }, 500);
     const body = await request.json().catch(() => null);
     const on = !(body && body.whitelisted === false);
-    return mutateIp(env, body, (row) => { row.whitelisted = on; if (on) row.blocked = false; });
+    return mutateIp(env, body, (row, scope) => {
+      if (scope === 'builder') { row.builderWhitelisted = on; if (on) row.builderBlocked = false; }
+      else { row.websiteWhitelisted = on; if (on) row.websiteBlocked = false; }
+    });
   } catch (e) { return json({ error: e.message || 'Could not update whitelist.' }, 500); }
 }
 
