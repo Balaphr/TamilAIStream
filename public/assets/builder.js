@@ -15,6 +15,10 @@ const paySymbol=s=>{
 };
 let csrf='',draft=null,publishedRevision=0,dirty=false,username='',currentTab='overview',editId=null,toastTimer,defaultStorageProvider='r2',itemAudioUpload=null,itemCoverUpload=null;
 let lib={query:'',filter:'all',page:1,size:15};
+/* Builder tabs — declared before boot() runs (boot is invoked mid-file);
+   referencing this const earlier would throw a TDZ ReferenceError and leave
+   the studio stuck on "Opening your studio…". */
+const BUILDER_TABS=['overview','library','design','listeners','security','help','trash','settings','preferences','publish'];
 const fallback='/assets/fallback-cover.jpg';
 function notify(s){const el=$('#toast');el.textContent=s;el.classList.add('visible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('visible'),3800)}
 function error(el,message){el.textContent=message;el.hidden=false}
@@ -39,7 +43,10 @@ async function boot(){
  // Route precedence on refresh/direct-link: URL hash first, then the last
  // visited tab, then Overview. (The old list omitted 'security' entirely,
  // which is why refreshing from Security landed back on Home.)
- const bootRoute=parseBuilderRoute();
+ // Guarded: a routing hiccup must never strand the studio on the startup
+ // screen — fall back to the saved tab / Overview instead.
+ let bootRoute=null;
+ try{bootRoute=parseBuilderRoute()}catch{}
  if(bootRoute)currentTab=bootRoute.tab;
  else{
   let savedTab=null;
@@ -1293,7 +1300,7 @@ function applySession(session){
   pub.forEach(b=>{if(b)b.hidden=!can('publish')});
 }
 /* ---------- URL routing: #/<tab>?<params> (refresh/Back/Forward safe) ---------- */
-const BUILDER_TABS=['overview','library','design','listeners','security','help','trash','settings','preferences','publish'];
+/* BUILDER_TABS is declared near the top of this file (boot() runs mid-file). */
 let routeWriteGuard=false;
 function parseBuilderRoute(){
   const hash=String(location.hash||'');
