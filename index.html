@@ -23,7 +23,7 @@
     <div class="side-label" data-label="sideMusicLabel">YOUR MUSIC</div>
     <nav class="side-nav">
       <button class="side-link active" data-view="discover"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navDiscover">Discover</span><i></i></button>
-      <button class="side-link" data-view="radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">All stations</span></button>
+      <button class="side-link" data-view="radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">Radio</span></button>
       <button class="side-link" data-view="songs"><svg><use href="/assets/icons.svg#music"/></svg><span data-label="navSongs">Songs</span></button>
       <button class="side-link" data-view="favorites"><svg><use href="/assets/icons.svg#heart"/></svg><span data-label="navFavorites">Favourites</span><small id="favorites-count"></small></button>
       <button class="side-link" data-view="downloads"><svg><use href="/assets/icons.svg#upload"/></svg><span data-label="navDownloads">Downloads</span><small id="downloads-count"></small></button>
@@ -88,7 +88,7 @@
   <nav class="mobile-drawer" id="mobile-drawer" aria-label="Main navigation">
     <div class="mobile-drawer-brand"><a class="brand" href="/" aria-label="TamilAI home"><img class="brand-mark" data-brand-logo src="/assets/logo.svg" alt=""><span class="brand-word"><b data-brand-name>TamilAI</b><em data-brand-suffix>.stream</em></span></a></div>
     <button class="mobile-drawer-link" data-view="discover"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navDiscover">Discover</span></button>
-    <button class="mobile-drawer-link" data-view="radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">All stations</span></button>
+    <button class="mobile-drawer-link" data-view="radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">Radio</span></button>
     <button class="mobile-drawer-link" data-view="songs"><svg><use href="/assets/icons.svg#music"/></svg><span data-label="navSongs">Songs</span></button>
     <button class="mobile-drawer-link" data-view="favorites"><svg><use href="/assets/icons.svg#heart"/></svg><span data-label="navFavorites">Favourites</span></button>
     <button class="mobile-drawer-link" data-view="downloads"><svg><use href="/assets/icons.svg#upload"/></svg><span data-label="navDownloads">Downloads</span></button>
@@ -96,7 +96,7 @@
   </nav>
   <div class="mobile-drawer-scrim" id="mobile-drawer-scrim"></div>
 </div>
-<nav class="mobile-nav" aria-label="Mobile navigation"><button data-view="discover" id="mnav-home" class="active"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navHomeLabel">Home</span></button><button type="button" id="mnav-search"><svg><use href="/assets/icons.svg#search"/></svg><span data-label="navSearchLabel">Search</span></button><button type="button" id="mnav-settings"><svg><use href="/assets/icons.svg#settings"/></svg><span data-label="navSettingsLabel">Settings</span></button></nav>
+<nav class="mobile-nav" aria-label="Mobile navigation"><button data-view="discover" id="mnav-home" class="active"><svg><use href="/assets/icons.svg#home"/></svg><span data-label="navHomeLabel">Home</span></button><button data-view="radio" id="mnav-radio"><svg><use href="/assets/icons.svg#radio"/></svg><span data-label="navRadio">Radio</span></button><button type="button" id="mnav-search"><svg><use href="/assets/icons.svg#search"/></svg><span data-label="navSearchLabel">Search</span></button><button type="button" id="mnav-settings"><svg><use href="/assets/icons.svg#settings"/></svg><span data-label="navSettingsLabel">Settings</span></button></nav>
 <footer class="player" aria-label="Audio player">
   <div class="now-playing"><div class="player-art"><img id="player-cover" src="/assets/fallback-cover.jpg" alt=""></div><div class="track-info"><div class="player-kicker" id="player-kicker">YOUR SOUNDTRACK</div><strong id="player-title"><span class="scroll-text">Pick a station</span></strong><span id="player-subtitle"><span class="scroll-text">Good music is waiting for you</span></span></div><button class="icon-button player-favorite" id="player-favorite" aria-label="Add current station to favourites" disabled><svg><use href="/assets/icons.svg#heart"/></svg></button></div>
   <div class="player-center"><div class="player-controls"><button class="icon-button optional-control" id="shuffle" aria-label="Shuffle"><svg><use href="/assets/icons.svg#shuffle"/></svg></button><button class="icon-button" id="previous" aria-label="Previous"><svg><use href="/assets/icons.svg#prev"/></svg></button><button class="player-play" id="player-play" aria-label="Play" disabled><svg><use id="player-play-icon" href="/assets/icons.svg#play"/></svg></button><button class="icon-button" id="next" aria-label="Next"><svg><use href="/assets/icons.svg#next"/></svg></button><button class="icon-button optional-control" id="repeat" aria-label="Repeat recording"><svg><use href="/assets/icons.svg#repeat"/></svg></button></div><div class="player-progress"><span id="elapsed">0:00</span><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek recording" disabled><span id="duration">LIVE</span></div></div>

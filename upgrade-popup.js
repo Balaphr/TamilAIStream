@@ -391,6 +391,7 @@ window.UpgradePopup = (function () {
                     // back-button safe): the page consumes this on return so
                     // the popup never re-fires immediately after coming back.
                     try { sessionStorage.setItem('tamilai_guest_signin_pending', '1'); } catch (e) {}
+                    try { sessionStorage.setItem('tamilai_guest_signin_pending_at', String(Date.now())); } catch (e) {}
                     try { window.dispatchEvent(new CustomEvent('tamilai:signin-clicked')); } catch (e) {}
                     var here = window.location.pathname.split('/').pop() || 'index.html';
                     var redirect = here + window.location.search + window.location.hash;

@@ -21,6 +21,24 @@ const GUEST_ACCESS_KEY='tamilai_guest_id';
    login.html and back so a successful sign-in resumes the same song on the
    same second instead of restarting it or landing on the homepage. */
 const GATE_RESUME_KEY='tamilai-gate-resume';
+/* Latch for "the listener came back from the sign-in page". It is written by
+   the guest gate just before it navigates to login.html and consumed once,
+   here, so that only that round trip may start the audio again. */
+let loginReturnPending=false;
+function consumeLoginReturn(){
+  let ok=false;
+  try{
+    const raw=sessionStorage.getItem('tamilai_guest_signin_pending');
+    const at=Number(sessionStorage.getItem('tamilai_guest_signin_pending_at'))||0;
+    /* Fresh only: an abandoned tab must not come back hours later and start
+       playing on its own. Builds that predate the timestamp keep the old
+       behaviour (flag present = fresh). */
+    ok=raw==='1'&&(!at||Date.now()-at<15*60000);
+    sessionStorage.removeItem('tamilai_guest_signin_pending');
+    sessionStorage.removeItem('tamilai_guest_signin_pending_at');
+  }catch{}
+  return ok;
+}
 let guestServerState=null,guestReportedMs=0,guestGateBusy=false,guestLoginSynced=false,guestLastShownStage=0,gatePausedItemId=null,guestSeeded=false;
 function guestAccessId(){
   let id='';try{id=localStorage.getItem(GUEST_ACCESS_KEY)||''}catch{}
@@ -133,13 +151,17 @@ async function guestGateReached(){
    position it was paused at. The element may still be loaded (in-page sign
    in) or may have been rebuilt by the redirect back from login.html - both
    paths resume the same song at the same second, never from 0:00. */
-function guestResumeAfterLogin(){
+function guestResumeAfterLogin(allowAutoPlay=true){
   guestGateLocked=false;
   const gate=readGateResume('site');
   if(gate&&gate.id===state.currentId){
     clearGateResume();
     resumeId=gate.id;
     resumePosition=Math.max(0,Number(gate.pos)||0);
+    /* Restoring a session (app open, refresh, tab restore) may bring the
+       song and the second back, but it must never start the audio: only a
+       completed sign-in or an explicit Play press may do that. */
+    if(!allowAutoPlay){if(audio.paused)userPaused=true;updatePlayerUI();return}
     userPaused=false;
     if(audio.paused&&!audio.ended&&(audio.currentSrc||audio.src)){
       try{if(resumePosition>0&&Math.abs((audio.currentTime||0)-resumePosition)>1)audio.currentTime=resumePosition}catch{}
@@ -150,6 +172,7 @@ function guestResumeAfterLogin(){
     return;
   }
   if(gate&&gate.id!==state.currentId)clearGateResume();
+  if(!allowAutoPlay)return;
   if(!gatePausedItemId||gatePausedItemId!==state.currentId){gatePausedItemId=null;return}
   gatePausedItemId=null;userPaused=false;
   if(audio.paused&&!audio.ended){const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
@@ -363,17 +386,29 @@ function render(){
  $('#page-title').innerHTML=state.view==='discover'?`${esc(s.welcomeTitle)} <span>${esc(s.welcomeAccent)}</span>`:`${esc(splitTitle.shift())} <span>${esc(splitTitle.join(' '))}</span>`;
  $$('[data-view]').forEach(x=>{if(x.classList.contains('side-link')||x.closest('.mobile-nav'))x.classList.toggle('active',x.dataset.view===state.view)});
  $('#favorites-count').textContent=favorites.size||'';
- let html='';
- if(state.view==='downloads') html=downloadsSection();
- else if(state.view!=='discover'||searching) html=radioSection();
- else for(const id of s.sectionOrder||['featured','radio','songs']){
-   if(id==='featured'&&s.featuredSection.visible){html+=featuredSection();html+=upcomingSection();}
-   if(id==='radio'&&s.radioSection.visible)html+=radioSection();
-   if(id==='songs'&&s.songsSection.visible){html+=songsSection();html+=customSections();html+=directorsSection();}
- }
- if(state.view==='discover'&&!searching&&s.moviesEnabled) html+=moviesSection();
- if(access.lockedSongs>0&&(state.view==='songs'||state.view==='discover')) html+=lockedTeaser();
- $('#sections').innerHTML=html||empty('Nothing here yet','Add and publish content from the studio.');
+  let html='';
+  if(state.view==='downloads') html=downloadsSection();
+  /* Every FM section lives on the Radio page: the featured rail, the
+     upcoming stations and the full station grid. Home keeps the songs and
+     the editorial sections — no station cards are rendered there. */
+  else if(state.view==='radio'){
+    if(!searching&&s.featuredSection.visible){html+=featuredSection();html+=upcomingSection();}
+    /* The station grid always renders here: this page is the home of every
+       FM station, so it may not be switched off by the home layout toggle. */
+    html+=radioSection();
+  }
+  else if(state.view!=='discover'||searching) html=radioSection();
+  else for(const id of s.sectionOrder||['featured','radio','songs']){
+    if(id==='songs'&&s.songsSection.visible){html+=songsSection();html+=customSections();html+=directorsSection();}
+  }
+  if(state.view==='discover'&&!searching&&s.moviesEnabled) html+=moviesSection();
+  if(access.lockedSongs>0&&(state.view==='songs'||state.view==='discover')) html+=lockedTeaser();
+  if(!html){
+    html=(state.view==='discover'&&!searching)
+      ? `<div class="empty">${icon('radio')}<b>Every live station is on Radio</b><p>All Tamil FM stations now live on the Radio page.</p><button type="button" class="primary-button" data-view="radio">Open Radio</button></div>`
+      : empty('Nothing here yet','Add and publish content from the studio.');
+  }
+  $('#sections').innerHTML=html;
  if(access.ads)$('#sections').insertAdjacentHTML('afterbegin',adBanner());
  else if(access.freeMode&&!access.loggedIn)$('#sections').insertAdjacentHTML('afterbegin',freeBanner());
  imageFallback($('#sections')); updatePlayerUI(); motionPass();
@@ -653,10 +688,17 @@ async function playItem(id,force=false,opts={}){
      if(audio.readyState>=1&&Number.isFinite(audio.duration)&&audio.duration>target+0.5){try{audio.currentTime=target}catch{}}
      else audio.addEventListener('loadedmetadata',seekBack);
    }
+   /* The listener paused or left the app while this source was still being
+      prepared: it must not start without an explicit Play press. */
+   if(userPaused){stopLoading();state.playing=false;updatePlayerUI();return}
    await audio.play();
- } catch(err){
-   if(generation!==playGeneration)return;
-   stopLoading();state.playing=false;state.startFailed=true;updatePlayerUI();
+  } catch(err){
+    if(generation!==playGeneration)return;
+    stopLoading();state.playing=false;
+    /* Paused on purpose (or while backgrounded): this is not a failure, it
+       is the state the listener asked for. Stay quiet and paused. */
+    if(userPaused){state.startFailed=false;updatePlayerUI();return}
+    state.startFailed=true;updatePlayerUI();
    const name=item.name||'This stream';
    toast(err&&err.name==='NotAllowedError'
      ?`Tap the play button to start ${name}.`
@@ -1751,11 +1793,11 @@ function restoreNowPlaying(){
     const np=memory.get('tamilai-nowplaying',null);
     if(!np||!np.id||!site.items.some(x=>x.id===np.id))return;
     state.currentId=np.id;resumeId=np.id;resumePosition=Math.max(0,Number(np.pos)||0);
-    /* Manual pause has absolute priority: if the listener had paused before
-       leaving/refreshing, restore exactly that paused state (same song,
-       same position) and never auto-resume. Only an explicit Play press
-       (togglePlay, which clears userPaused) may start playback again. */
-    if(np.userPaused){userPaused=true}
+    /* Opening the app or refreshing the page must never start audio on its
+       own. The same song and the same second come back, but playback always
+       stays paused: only an explicit Play press (togglePlay / playItem from a
+       tap) clears userPaused and starts the stream again. */
+    userPaused=true;
     updatePlayerUI();
   }catch{}
 }
@@ -1767,7 +1809,21 @@ function refreshContent(){
 let hiddenSince=0;
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){
-    hiddenSince=Date.now();releaseWakeLock();saveNowPlaying();
+    hiddenSince=Date.now();releaseWakeLock();
+    /* Leaving the app stops the stream on purpose. Minimising, switching
+       apps or locking the screen must never leave audio running, so coming
+       back to the foreground finds a paused player with the same song and
+       the same second — the listener starts it again with an explicit Play.
+       The one exception is the existing "keep playing in the background"
+       setting, which is an explicit opt-in to background playback. */
+    if(!prefs.wake&&state.currentId){
+      userPaused=true;
+      if(!audio.paused&&!audio.ended){
+        if(audio.currentTime>0)resumePosition=audio.currentTime;
+        audio.pause();
+      }
+    }
+    saveNowPlaying();
     // Freeze the decorative CSS animations (hero blur drift, per-card
     // marquees, ticker) so a backgrounded tab on Android stops burning CPU.
     document.documentElement.classList.add('page-hidden');
@@ -1775,20 +1831,22 @@ document.addEventListener('visibilitychange',()=>{
   else{
     document.documentElement.classList.remove('page-hidden');
     updatePlayerUI();
-    // Repair the stream first — that is what the listener came back for.
-    // (resumePlayback itself refuses to run while manually paused.)
-    if(pendingReconnect&&!userPaused){pendingReconnect=false;resumePlayback()}
+    /* Returning to the foreground never resumes anything: the previous
+       stream, if it is still attached, simply stays paused until Play is
+       pressed. Nothing here may call play(). */
+    pendingReconnect=false;
     // Content refresh is not urgent: give the audio a moment to settle and
     // never kick off DOM work for a tab that is being hidden again.
     if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();setTimeout(()=>{if(!document.hidden)refreshContent()},900)}
     if(pendingGate){pendingGate=false;guestGateReached();return}
     if(pendingAdBreak){pendingAdBreak=false;showAdBreak()}
     else if(adRunning&&adEndsAt&&Date.now()>=adEndsAt)endAdBreak(adResumeOnEnd);
-    if(loadingPending&&!userPaused)startLoading(false);
-    // Android pauses the element when another app takes audio focus or the
-    // screen locks. Pick the same song back up on the exact second it stopped
-    // - no tap needed. A pause the listener asked for is never undone.
-    if(!userPaused&&!adRunning&&!guestGateLocked&&!loadingPending&&state.currentId&&audio.paused&&!audio.ended)resumePlayback();
+    if(loadingPending){
+      if(!userPaused)startLoading(false);
+      /* A start that was cancelled by backgrounding must not leave a
+         CONNECTING badge behind: park it as paused until Play is pressed. */
+      else if(audio.paused){stopLoading();updatePlayerUI()}
+    }
     if(prefs.wake&&state.playing)requestWakeLock();
   }
 });
@@ -2620,6 +2678,11 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'){const drawer=$('#mo
 async function boot(){
  const savedView=memory.get('tamilai-view','discover');
  if(typeof savedView==='string'&&savedView)state.view=savedView;
+ /* Read (and consume) the sign-in round-trip latch before the first await:
+    boot() starts synchronously, so this always beats the pageshow handler.
+    Nothing else may start playback when the app opens or refreshes. */
+ const loginReturn=consumeLoginReturn();
+ loginReturnPending=loginReturn;
  runSplash();
  document.querySelectorAll('[data-set-tab]').forEach(b=>{if(!b.dataset.bound){b.dataset.bound='1'}});
  try{await hydrateDownloads()}catch{}
@@ -2630,7 +2693,9 @@ async function boot(){
      the login requirement immediately; a signed-in user clears the record. */
   if(access.loggedIn||access.admin){
     if(!guestLoginSynced){guestLoginSynced=true;trackGuestAccess('login')}
-    guestResumeAfterLogin();
+    /* Only the login round trip may continue a song on its own; a plain
+       open/refresh restores the song and the position but stays paused. */
+    guestResumeAfterLogin(loginReturn);
   }else{
     /* Safety net: if the status call never settles the local mirror still has
        to arm, otherwise a guest on a flaky network would never see the gate. */
@@ -2667,10 +2732,14 @@ window.addEventListener('focus',refreshAdminUnlock);
    the server so a completed login continues playback instead of re-popping. */
 window.addEventListener('pageshow',()=>{
   guestGateBusy=false;
-  let pendingSignIn=false;
-  try{pendingSignIn=sessionStorage.getItem('tamilai_guest_signin_pending')==='1';if(pendingSignIn)sessionStorage.removeItem('tamilai_guest_signin_pending')}catch{}
+  /* boot() consumed the sign-in latch before its first await; take it here
+     exactly once so a later bfcache restore can never replay it. */
+  const pendingSignIn=loginReturnPending;
+  loginReturnPending=false;
   if(access.loggedIn||access.admin){
-    guestResumeAfterLogin();
+    /* Coming back to the page never resumes on its own — only the round trip
+       from the guest gate's Sign In button continues the paused song. */
+    if(pendingSignIn)guestResumeAfterLogin(true);
     return;
   }
   // Always re-sync with the server on restore (bfcache/back-button safe):
@@ -2686,8 +2755,7 @@ window.addEventListener('pageshow',()=>{
        limit: put the same song back on instead of reopening the popup they
        just left. The next 30s boundary raises the next one. */
     if(pendingSignIn&&!guestGateLocked&&state.currentId&&audio.paused&&!audio.ended){
-      gatePausedItemId=null;clearGateResume();userPaused=false;
-      const p=audio.play();if(p&&p.catch)p.catch(()=>{})
+      guestResumeAfterLogin(true);
     }
   });
 });
