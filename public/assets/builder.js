@@ -1074,21 +1074,31 @@ document.addEventListener('click',async e=>{
   const id=String(ownSelect.dataset.ownSelect||''); if(ownSelect.checked) selectedOwnIds.add(id); else selectedOwnIds.delete(id);
   renderOwnStorageLibrary();return;
  }
- const ownDeleteSelected=e.target.closest('#own-delete-selected');if(ownDeleteSelected){
+  const ownDeleteSelected=e.target.closest('#own-delete-selected');if(ownDeleteSelected){
   const ids=ownStorageLibraryItems().filter(x=>selectedOwnIds.has(String(x.id))).map(x=>String(x.id));
   if(!ids.length){notify('Select at least one Own Storage song to delete.');return}
-  if(!confirm(`Move ${ids.length} selected Own Storage song(s) to Trash? They will be removed from the live website and their Own Storage files will be moved to provider Trash.`))return;
-  ownDeleteSelected.disabled=true;ownDeleteSelected.textContent='Deleting...';
+  if(!confirm(`Delete ${ids.length} selected Own Storage song(s)? This removes them from Builder/website and permanently deletes their Own Storage files.`))return;
+  ownDeleteSelected.disabled=true;
+  const label=ownDeleteSelected.textContent;
   try{
     if(dirty&&!await saveDraft(false))return;
-    const result=await api('/api/admin/trash',{method:'POST',body:{itemIds:ids}});
-    draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;
+    let deleted=0, removedFromLive=false; const missing=[];
+    const chunkSize=3; // 2 Own Storage API calls per song; keep under Worker subrequest limits
+    for(let i=0;i<ids.length;i+=chunkSize){
+      const chunk=ids.slice(i,i+chunkSize);
+      ownDeleteSelected.textContent=`Deleting ${Math.min(i+chunkSize,ids.length)}/${ids.length}...`;
+      const result=await api('/api/admin/trash',{method:'POST',body:{itemIds:chunk}});
+      draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;
+      deleted += Number(result.deletedCount||0);
+      removedFromLive = removedFromLive || !!result.removedFromLive;
+      (result.missingIds||[]).forEach(id=>missing.push(id));
+      chunk.forEach(id=>{ if((result.items||[]).some(it=>String(it.item?.id||'')===String(id)) || (result.missingIds||[]).includes(id)) selectedOwnIds.delete(String(id)); });
+    }
     ids.forEach(id=>selectedOwnIds.delete(String(id)));
     renderAll();updateTrashBadge(); if(currentTab==='trash')await renderTrash();
-    const n=result.deletedCount||ids.length;
-    notify((result.removedFromLive?`Moved ${n} item(s) to Trash and removed from the live website.`:`Moved ${n} item(s) to Trash.`)+(result.missingIds&&result.missingIds.length?` (${result.missingIds.length} already missing)`:'' ));
+    notify((removedFromLive?`Deleted ${deleted} item(s) and removed them from the live website.`:`Deleted ${deleted} item(s).`)+(missing.length?` (${missing.length} already missing)`:'' ));
   }catch(err){notify(err.message)}
-  finally{renderOwnStorageLibrary()}
+  finally{ownDeleteSelected.textContent=label;renderOwnStorageLibrary()}
   return;
  }
  const ownSync=e.target.closest('[data-own-storage-sync]');if(ownSync){runOwnStorageSync(ownSync);return}

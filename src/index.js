@@ -1787,14 +1787,17 @@ async function handleOwnStorageUpload(request, env) {
   }
 }
 
-async function callOwnStorageAction(env, path, method) {
-  const resolved = await resolveOwnStorageApiKey(env);
-  if (!resolved.key) {
+async function callOwnStorageAction(env, path, method, apiKeyOverride = '') {
+  let apiKey = String(apiKeyOverride || '').trim();
+  if (!apiKey) {
+    const resolved = await resolveOwnStorageApiKey(env);
+    apiKey = String(resolved.key || '').trim();
+  }
+  if (!apiKey) {
     const err = new Error('Own Storage is not connected. Save a valid API key in Builder settings.');
     err.status = 400;
     throw err;
   }
-  const apiKey = resolved.key;
   let response;
   try {
     response = await ownStorageRequest(apiKey, path, { method }, env);
@@ -2378,6 +2381,7 @@ async function handleOwnStorageSync(env) {
     // - Ledger-only fallback: probe a bounded number of existing Own Storage items;
     //   remove only when probe confirms missing (404/410/gone), never on transient errors.
     let removedMissing = 0;
+    let repairedUrlCount = 0;
     const removedMissingIds = new Set();
     const activeIds = scan.source === 'api' ? new Set([...scan.files.keys()].map(String)) : null;
     const probeBudget = { left: scan.source === 'api' ? 0 : 40 };
@@ -2414,13 +2418,15 @@ async function handleOwnStorageSync(env) {
 
       // Repair canonical media URL if needed (keeps playback working; does not touch R2).
       const canonical = `${ownStorageBaseUrl(env)}/api/media/${encodeURIComponent(objectId)}`;
+      let changedUrl = false;
       if (item.streamUrl !== canonical && ownStorageObjectIdFromUrl(item.streamUrl || '', env) === objectId) {
-        item.streamUrl = canonical;
+        item.streamUrl = canonical; changedUrl = true;
       } else if (!item.streamUrl && objectId) {
-        item.streamUrl = canonical;
+        item.streamUrl = canonical; changedUrl = true;
       }
-      if (item.audioStorageProvider !== 'own') item.audioStorageProvider = 'own';
-      if (!item.audioObjectId) item.audioObjectId = objectId;
+      if (item.audioStorageProvider !== 'own') { item.audioStorageProvider = 'own'; changedUrl = true; }
+      if (!item.audioObjectId && objectId) { item.audioObjectId = objectId; changedUrl = true; }
+      if (changedUrl) repairedUrlCount++;
       kept.push(item);
     }
     removedMissing = state.draft.items.length - kept.length;
@@ -2428,7 +2434,7 @@ async function handleOwnStorageSync(env) {
     if (removedMissing > 0) {
       state.draft = removeDeletedItemReferences(state.draft, removedMissingIds);
     }
-    if (removedMissing > 0 || scan.source !== 'api') {
+    if (removedMissing > 0 || repairedUrlCount > 0) {
       seenIds.clear(); seenObjectIds.clear(); seenUrls.clear();
       for (const item of state.draft.items) {
         if (item.id) seenIds.add(String(item.id));
@@ -2586,7 +2592,7 @@ async function handleOwnStorageSync(env) {
       } catch {}
     }
 
-    if (added || repaired.items || removedMissing) {
+    if (added || repaired.items || removedMissing || repairedUrlCount) {
       state.draft.revision = (Number(state.draft.revision) || 0) + 1;
       await saveAttachedBuilderState(env, state);
     }
@@ -3323,19 +3329,34 @@ async function handleAttachedBuilderTrashDelete(request, env) {
     // Permanently delete Own Storage files for removed Builder items (active storage + provider trash).
     // Files still referenced by remaining draft/manifest items are kept. 404 = already gone.
     // Fail clearly on real delete/auth/permission errors (no ghost success / no silent valid-song loss).
+    const ownTargets = [];
+    const seenOwnTargets = new Set();
+    for (const item of targets) {
+      for (const ref of itemStorageReferences(item).filter(reference => reference.provider === 'own')) {
+        const objectId = String(ref.objectId || '');
+        if (!objectId || activeOwnIds.has(objectId) || seenOwnTargets.has(objectId)) continue;
+        seenOwnTargets.add(objectId);
+        ownTargets.push(objectId);
+      }
+    }
+    let ownApiKey = '';
+    if (ownTargets.length) {
+      const resolvedOwn = await resolveOwnStorageApiKey(env);
+      ownApiKey = String(resolvedOwn.key || '').trim();
+      if (!ownApiKey) {
+        const err = new Error('Own Storage is not connected. Save a valid API key in Builder settings.');
+        err.status = 400;
+        throw err;
+      }
+    }
     const deletedOwnIds = new Set();
     const ownDeleteWarnings = [];
-    for (const item of targets) {
-      const refs = itemStorageReferences(item).filter(reference => reference.provider === 'own');
-      for (const file of refs) {
-        const objectId = String(file.objectId || '');
-        if (!objectId || activeOwnIds.has(objectId) || deletedOwnIds.has(objectId)) continue;
-        try { await callOwnStorageAction(env, `/api/files/${encodeURIComponent(objectId)}`, 'DELETE'); }
-        catch (error) { if (error.status !== 404) throw error; }
-        try { await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/permanent`, 'DELETE'); }
-        catch (error) { if (error.status !== 404) throw error; }
-        deletedOwnIds.add(objectId);
-      }
+    for (const objectId of ownTargets) {
+      try { await callOwnStorageAction(env, `/api/files/${encodeURIComponent(objectId)}`, 'DELETE', ownApiKey); }
+      catch (error) { if (error.status !== 404) throw error; }
+      try { await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/permanent`, 'DELETE', ownApiKey); }
+      catch (error) { if (error.status !== 404) throw error; }
+      deletedOwnIds.add(objectId);
     }
 
     const entries = [];
@@ -3382,7 +3403,7 @@ async function handleAttachedBuilderTrashDelete(request, env) {
     state.draft = removeDeletedItemReferences(state.draft, targetIdSet);
     state.draft.revision = (Number(state.draft.revision) || 0) + 1;
     if (removedFromLive && wasPublishedClean) state.publishedRevision = state.draft.revision;
-    if (removedFromLive) await createAttachedBuilderSnapshot(env, manifest, 'Before deleting items');
+    try { await createAttachedBuilderSnapshot(env, manifest, 'Before deleting Own Storage items'); } catch {}
     await saveAttachedBuilderTrash(env, nextTrash);
     if (removedFromLive) {
       for (const field of ['songs', 'stations']) {
