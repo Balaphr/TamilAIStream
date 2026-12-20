@@ -10,13 +10,49 @@
 </head>
 <body>
 <div class="splash" id="splash" aria-hidden="true">
+  <div class="splash-vignette"></div>
+  <div class="splash-sparks"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
   <div class="splash-stage">
-    <div class="splash-rings"><i></i><i></i><i></i></div>
-    <img class="splash-logo" src="/assets/logo.svg" alt="">
+    <div class="splash-halo"></div>
+    <div class="splash-orbit"><i></i><i></i><i></i></div>
+    <div class="splash-logo3d">
+      <div class="splash-logo-inner">
+        <img class="splash-logo" src="/assets/logo.svg" alt="">
+        <span class="splash-logo-glint"></span>
+      </div>
+    </div>
     <div class="splash-word"><b>Tamil<span>AI</span></b><em>.stream</em></div>
     <div class="splash-bars"><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="splash-track"><i></i></div>
+    <p class="splash-tag" data-brand-tagline>YOUR SOUND. YOUR SPACE.</p>
   </div>
+  <div class="splash-flare"></div>
 </div>
+<script>
+/* Opening gate for the cinematic splash. Runs before the first paint so a
+   reload or an in-app navigation inside the same session never flashes it:
+   only the initial opening of the app (a fresh session) plays the intro. */
+(function () {
+  var el = document.getElementById('splash');
+  if (!el) return;
+  var live = true;
+  try { live = !sessionStorage.getItem('tamilai-splash-seen'); } catch (e) {}
+  if (!live) { el.classList.add('is-off'); return; }
+  try { sessionStorage.setItem('tamilai-splash-seen', '1'); } catch (e) {}
+  window.__splashStart = Date.now();
+  el.classList.add('is-live');
+  document.body.classList.add('splashing');
+  /* Safety net: site.js owns the real five-second timeline, but if it never
+     boots the splash must still clear itself instead of trapping the page. */
+  setTimeout(function () {
+    try {
+      el.classList.add('is-done');
+      document.body.classList.remove('splashing');
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 700);
+    } catch (e) {}
+  }, 6400);
+})();
+</script>
 <div class="app-shell">
   <aside class="sidebar" id="sidebar" aria-label="Main navigation">
     <a class="brand" href="/" aria-label="TamilAI home"><img class="brand-mark" data-brand-logo src="/assets/logo.svg" alt=""><span class="brand-word"><b data-brand-name>TamilAI</b><em data-brand-suffix>.stream</em><small data-brand-tagline>YOUR SOUND. YOUR SPACE.</small></span></a>
@@ -247,7 +283,7 @@
         <li><label class="switch-row"><span><b data-label="dataSaverLabel">Data saver</b><small data-label="dataSaverHint">Smaller covers and fewer effects.</small></span><input type="checkbox" id="set-datasaver"><i></i></label></li>
         <li><label class="switch-row"><span><b data-label="reduceMotionLabel">Reduce motion</b><small>Stop the spinning art and equaliser animation.</small></span><input type="checkbox" id="set-motion"><i></i></label></li>
         <li><label class="switch-row"><span><b data-label="autoplayLabel">Autoplay next song</b><small>Keep the music going when a song ends.</small></span><input type="checkbox" id="set-autoplay"><i></i></label></li>
-        <li><label class="switch-row"><span><b>Wake lock (keep playing)</b><small>Ask the phone to keep the stream alive in the background.</small></span><input type="checkbox" id="set-wakelock"><i></i></label></li>
+        <li><label class="switch-row"><span><b>Wake lock (screen on)</b><small>Keep the screen on while music plays. Audio keeps playing in the background either way.</small></span><input type="checkbox" id="set-wakelock"><i></i></label></li>
       </ul>
       <div class="set-links">
         <button type="button" class="button-ghost" data-open-plans id="settings-plans">Plans &amp; upgrades</button>

@@ -1806,23 +1806,17 @@ function refreshContent(){
   try{if(typeof ContentSync!=='undefined'&&ContentSync&&typeof ContentSync.pollForChanges==='function'){ContentSync.pollForChanges();return}}catch{}
   fetchSite(true);
 }
-let hiddenSince=0;
+let hiddenSince=0,bgWasPlaying=false;
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){
     hiddenSince=Date.now();releaseWakeLock();
-    /* Leaving the app stops the stream on purpose. Minimising, switching
-       apps or locking the screen must never leave audio running, so coming
-       back to the foreground finds a paused player with the same song and
-       the same second — the listener starts it again with an explicit Play.
-       The one exception is the existing "keep playing in the background"
-       setting, which is an explicit opt-in to background playback. */
-    if(!prefs.wake&&state.currentId){
-      userPaused=true;
-      if(!audio.paused&&!audio.ended){
-        if(audio.currentTime>0)resumePosition=audio.currentTime;
-        audio.pause();
-      }
-    }
+    /* Backgrounding must never stop the audio. Minimising the app, switching
+       apps or locking the phone keeps the current song or FM running for as
+       long as this page session is alive — only an explicit Pause, the
+       lock-screen pause button or the end of the track stops it. Remember
+       that the session was live so returning to the foreground can repair an
+       OS-side pause instead of silently staying silent. */
+    bgWasPlaying=!!state.currentId&&!audio.paused&&!audio.ended;
     saveNowPlaying();
     // Freeze the decorative CSS animations (hero blur drift, per-card
     // marquees, ticker) so a backgrounded tab on Android stops burning CPU.
@@ -1831,10 +1825,16 @@ document.addEventListener('visibilitychange',()=>{
   else{
     document.documentElement.classList.remove('page-hidden');
     updatePlayerUI();
-    /* Returning to the foreground never resumes anything: the previous
-       stream, if it is still attached, simply stays paused until Play is
-       pressed. Nothing here may call play(). */
+    /* Returning to the foreground never starts a fresh session: a reopened
+       app or site restores the song and the second with userPaused=true, so
+       nothing here can autoplay. This only repairs an existing session that
+       was live when the page was hidden and that the OS paused underneath
+       us (audio focus taken, WebView backgrounded). An explicit Pause — on
+       the page or on the lock screen — sets userPaused and always wins. */
+    const repair=bgWasPlaying&&!userPaused&&state.currentId&&audio.paused&&!audio.ended&&(audio.currentSrc||audio.src);
+    bgWasPlaying=false;
     pendingReconnect=false;
+    if(repair)resumePlayback();
     // Content refresh is not urgent: give the audio a moment to settle and
     // never kick off DOM work for a tab that is being hidden again.
     if(Date.now()-lastContentRefresh>20000){lastContentRefresh=Date.now();setTimeout(()=>{if(!document.hidden)refreshContent()},900)}
@@ -1850,6 +1850,11 @@ document.addEventListener('visibilitychange',()=>{
     if(prefs.wake&&state.playing)requestWakeLock();
   }
 });
+/* Android can freeze a backgrounded page without ever firing a hidden→visible
+   cycle first. Persist the position there too, but never pause: a frozen page
+   is exactly the "keep playing in the background" case. */
+document.addEventListener('freeze',()=>{bgWasPlaying=!!state.currentId&&!audio.paused&&!audio.ended;saveNowPlaying()});
+document.addEventListener('resume',()=>{document.documentElement.classList.remove('page-hidden');updatePlayerUI()});
 /* A tab can be opened straight into the background (restored session, Android
    handing the app off). visibilitychange never fires for that initial state,
    so the animation freeze has to be applied here as well. */
@@ -2073,13 +2078,25 @@ function directorsSection(){
 }
 
 /* ---------- splash screen ---------- */
+/* Five seconds of cinema on the initial opening of the app, then Home. The
+   gate in index.html decides once per session whether a load counts as an
+   opening: a reload or an in-app navigation never plays the intro, and the
+   splash itself never waits on a network request. */
 function runSplash(){
   const el=$('#splash');if(!el)return;
-  const seen=memory.get('tamilai-splash',false);
-  const done=()=>{el.classList.add('is-done');document.body.classList.remove('splashing');setTimeout(()=>el.remove(),700)};
+  const done=()=>{el.classList.add('is-done');document.body.classList.remove('splashing');setTimeout(()=>{if(el.parentNode)el.remove()},700)};
+  if(el.classList.contains('is-off')){el.remove();return}
+  el.classList.add('is-live');
   document.body.classList.add('splashing');
-  if(reduceMotion()||prefs.motion||seen){setTimeout(done,seen?120:460);memory.set('tamilai-splash',true);return}
-  setTimeout(()=>{memory.set('tamilai-splash',true);done()},700);
+  /* Count the hold from the moment the gate revealed the splash, so a slow
+     script load still adds up to a five second intro overall. */
+  const started=Number(window.__splashStart)||Date.now();
+  const hold=Math.max(600,4400-(Date.now()-started));
+  setTimeout(()=>{
+    /* The opening always lands on Home, whatever view the session saved. */
+    try{if(state.view!=='discover')setView('discover')}catch{}
+    done();
+  },hold);
 }
 
 /* ---------- featured artwork rotates every 5 s ---------- */

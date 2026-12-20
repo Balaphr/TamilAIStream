@@ -49,7 +49,10 @@ async function setup() {
 }
 
 async function request(env, path, method = 'GET', body, headers = {}) {
-  const all = { ...headers };
+  // A real browser always sends a User-Agent; without one the security gate
+  // classifies the client as unknown automation and refuses audio, which is
+  // the correct behaviour and not what this suite is here to test.
+  const all = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36', ...headers };
   if (body !== undefined) all['Content-Type'] = 'application/json';
   const response = await worker.fetch(new Request(`https://test.local${path}`, {
     method,
