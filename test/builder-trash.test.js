@@ -238,7 +238,7 @@ test('Own Storage credentials are encrypted and uploads verify public playback',
   }
 });
 
-test('Own Storage Builder Trash moves, restores, and permanently deletes provider files', async () => {
+test('Own Storage Builder delete permanently deletes provider files and removes stale records', async () => {
   const { bucket, env, token } = await setup([]);
   const apiKey = 'own-storage-trash-test-key';
   const actions = [];
@@ -259,6 +259,7 @@ test('Own Storage Builder Trash moves, restores, and permanently deletes provide
     const itemTrashMatch = /^\/api\/trash\/([^/]+)\/(restore|permanent)$/.exec(url.pathname);
     if (itemTrashMatch) {
       if (itemTrashMatch[2] === 'restore') providerTrash.delete(itemTrashMatch[1]);
+      if (itemTrashMatch[2] === 'permanent') providerTrash.delete(itemTrashMatch[1]);
       return new Response(null, { status: 200 });
     }
     if (url.pathname.startsWith('/api/media/')) {
@@ -297,18 +298,11 @@ test('Own Storage Builder Trash moves, restores, and permanently deletes provide
     assert.equal((await readJson(bucket, 'content-manifest.json')).data.songs.length, 0);
     assert.ok(actions.includes('DELETE /api/files/audio-1'));
     assert.ok(actions.includes('DELETE /api/files/cover-1'));
-
-    const restored = await request(env, '/api/admin/trash/restore', 'POST', { id: removed.data.item.id }, token);
-    assert.equal(restored.response.status, 200);
-    assert.ok(actions.includes('POST /api/trash/audio-1/restore'));
-    assert.ok(actions.includes('POST /api/trash/cover-1/restore'));
-
-    const removedAgain = await request(env, '/api/admin/trash', 'POST', { itemId: songItem.id }, token);
-    const purged = await request(env, '/api/admin/trash/permanent-delete', 'POST', { id: removedAgain.data.item.id }, token);
-    assert.equal(purged.response.status, 200);
-    assert.equal(purged.data.deletedFiles, 2);
     assert.ok(actions.includes('DELETE /api/trash/audio-1/permanent'));
     assert.ok(actions.includes('DELETE /api/trash/cover-1/permanent'));
+    assert.equal(removed.data.deletedOwnFiles, 2);
+    const draftAfter = await readJson(bucket, 'builder-draft.json');
+    assert.equal(draftAfter.draft.items.some(item => item.id === songItem.id), false);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -364,7 +358,7 @@ test('Own Storage shared media is not moved or purged while another live item us
   }
 });
 
-test('Builder restores shared Own Storage media according to its current provider state', async () => {
+test('Builder does not delete shared Own Storage media until last reference is removed', async () => {
   const { bucket, env, token } = await setup([]);
   const providerTrash = new Set();
   const actions = [];
@@ -381,8 +375,10 @@ test('Builder restores shared Own Storage media according to its current provide
       providerTrash.add('shared-audio');
       return new Response(null, { status: 200 });
     }
-    if (url.pathname === '/api/trash/shared-audio/restore' && method === 'POST') {
-      providerTrash.delete('shared-audio');
+    const itemTrashMatch = /^\/api\/trash\/([^/]+)\/(restore|permanent)$/.exec(url.pathname);
+    if (itemTrashMatch) {
+      if (itemTrashMatch[2] === 'restore') providerTrash.delete(itemTrashMatch[1]);
+      if (itemTrashMatch[2] === 'permanent') providerTrash.delete(itemTrashMatch[1]);
       return new Response(null, { status: 200 });
     }
     if (url.pathname === '/api/media/shared-audio') {
@@ -412,18 +408,12 @@ test('Builder restores shared Own Storage media according to its current provide
 
     const removedFirst = await request(env, '/api/admin/trash', 'POST', { itemId: first.id }, token);
     assert.equal(removedFirst.response.status, 200);
-    assert.equal(providerTrash.has('shared-audio'), false);
+    assert.equal(actions.includes('DELETE /api/files/shared-audio'), false);
+
     const removedSecond = await request(env, '/api/admin/trash', 'POST', { itemId: second.id }, token);
     assert.equal(removedSecond.response.status, 200);
-    assert.equal(providerTrash.has('shared-audio'), true);
-
-    const restoredFirst = await request(env, '/api/admin/trash/restore', 'POST', { id: removedFirst.data.item.id }, token);
-    assert.equal(restoredFirst.response.status, 200);
-    const restoredSecond = await request(env, '/api/admin/trash/restore', 'POST', { id: removedSecond.data.item.id }, token);
-    assert.equal(restoredSecond.response.status, 200);
-    assert.equal(actions.filter(action => action === 'POST /api/trash/shared-audio/restore').length, 1);
-    const currentDraft = await readJson(bucket, 'builder-draft.json');
-    assert.deepEqual(currentDraft.draft.items.map(item => item.id).sort(), [first.id, second.id].sort());
+    assert.ok(actions.includes('DELETE /api/files/shared-audio'));
+    assert.ok(actions.includes('DELETE /api/trash/shared-audio/permanent'));
   } finally {
     globalThis.fetch = originalFetch;
   }

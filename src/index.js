@@ -1404,17 +1404,20 @@ function ownStorageStatusHint(status) {
   return '';
 }
 
-function ownStorageHttpError(response, action) {
+function ownStorageHttpError(response, action, detail='') {
   if (response.status === 401 || response.status === 403) {
-    const error = new Error('Own Storage rejected the API key. Save and test a valid key in Builder settings.');
+    const error = new Error('Own Storage rejected the API key or permission was denied. Save and test a valid key in Builder settings.');
     error.status = response.status;
     return error;
   }
   const hint = ownStorageStatusHint(response.status);
+  const cleanDetail = String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 180);
   const message = hint
     || (response.status === 404
       ? `Own Storage could not find the file to ${action}.`
-      : `Own Storage ${action} failed (HTTP ${response.status}).`);
+      : cleanDetail
+        ? `Own Storage ${action} failed (HTTP ${response.status}): ${cleanDetail}`
+        : `Own Storage ${action} failed (HTTP ${response.status}).`);
   const error = new Error(message);
   error.status = response.status;
   return error;
@@ -1786,15 +1789,25 @@ async function handleOwnStorageUpload(request, env) {
 
 async function callOwnStorageAction(env, path, method) {
   const resolved = await resolveOwnStorageApiKey(env);
-  if (!resolved.key) throw new Error('Own Storage is not connected.');
+  if (!resolved.key) {
+    const err = new Error('Own Storage is not connected. Save a valid API key in Builder settings.');
+    err.status = 400;
+    throw err;
+  }
   const apiKey = resolved.key;
   let response;
   try {
     response = await ownStorageRequest(apiKey, path, { method }, env);
   } catch {
-    throw new Error('Could not reach Own Storage. The Builder item was not changed.');
+    const err = new Error('Could not reach Own Storage. Check the storage service and API connection.');
+    err.status = 502;
+    throw err;
   }
-  if (!response.ok) throw ownStorageHttpError(response, method === 'POST' ? 'restore' : 'delete');
+  if (!response.ok) {
+    let detail = '';
+    try { detail = (await response.clone().text()).slice(0, 200); } catch {}
+    throw ownStorageHttpError(response, method === 'POST' ? 'restore' : 'delete', detail);
+  }
   return response;
 }
 
@@ -2360,42 +2373,68 @@ async function handleOwnStorageSync(env) {
       for (const reference of itemOwnStorageReferences(item)) seenObjectIds.add(String(reference.objectId));
     }
 
-    // When Own Storage exposes an authoritative active-file listing, mirror it:
-    // drop Own Storage items whose file no longer exists there. Ledger-only scans
-    // are not authoritative for deletions, so never prune from them. R2 untouched.
+    // Remove Own Storage draft items whose actual file is gone.
+    // - Authoritative API listing: missing from active list => removed.
+    // - Ledger-only fallback: probe a bounded number of existing Own Storage items;
+    //   remove only when probe confirms missing (404/410/gone), never on transient errors.
     let removedMissing = 0;
     const removedMissingIds = new Set();
-    if (scan.source === 'api') {
-      const activeIds = new Set([...scan.files.keys()].map(String));
-      const kept = [];
-      for (const item of state.draft.items) {
-        const ownRefs = itemOwnStorageReferences(item).filter(r => r.role === 'audio');
-        if (!ownRefs.length) { kept.push(item); continue; }
-        const objectId = String(ownRefs[0].objectId || '');
-        if (!objectId) { kept.push(item); continue; }
-        if (unavailable.has(objectId) || !activeIds.has(objectId)) {
-          if (item.id) removedMissingIds.add(String(item.id));
-          if (objectId) {
-            const purged = new Set([...(trash.purgedOwnIds || []).map(String)]);
-            purged.add(objectId);
-            trash.purgedOwnIds = [...purged];
-            unavailable.add(objectId);
-          }
-          continue;
+    const activeIds = scan.source === 'api' ? new Set([...scan.files.keys()].map(String)) : null;
+    const probeBudget = { left: scan.source === 'api' ? 0 : 40 };
+    const kept = [];
+    for (const item of state.draft.items) {
+      const ownRefs = itemOwnStorageReferences(item).filter(r => r.role === 'audio');
+      if (!ownRefs.length) { kept.push(item); continue; }
+      const objectId = String(ownRefs[0].objectId || '');
+      if (!objectId) { kept.push(item); continue; }
+
+      let missingNow = false;
+      if (activeIds) {
+        missingNow = unavailable.has(objectId) || !activeIds.has(objectId);
+      } else if (unavailable.has(objectId)) {
+        missingNow = true;
+      } else if (probeBudget.left > 0) {
+        probeBudget.left--;
+        const probe = await probeOwnStorageMedia(objectId, env);
+        if (probe.reachable && !probe.ok && [404, 410].includes(probe.status)) {
+          missingNow = true;
+          unavailable.add(objectId);
         }
-        kept.push(item);
       }
-      removedMissing = state.draft.items.length - kept.length;
-      state.draft.items = kept;
-      if (removedMissing > 0) {
-        state.draft = removeDeletedItemReferences(state.draft, removedMissingIds);
-        seenIds.clear(); seenObjectIds.clear(); seenUrls.clear();
-        for (const item of state.draft.items) {
-          if (item.id) seenIds.add(String(item.id));
-          if (item.streamUrl) seenUrls.add(String(item.streamUrl));
-          if (item.coverUrl) seenUrls.add(String(item.coverUrl));
-          for (const reference of itemOwnStorageReferences(item)) seenObjectIds.add(String(reference.objectId));
+
+      if (missingNow) {
+        if (item.id) removedMissingIds.add(String(item.id));
+        if (objectId) {
+          const purged = new Set([...(trash.purgedOwnIds || []).map(String)]);
+          purged.add(objectId);
+          trash.purgedOwnIds = [...purged];
         }
+        continue;
+      }
+
+      // Repair canonical media URL if needed (keeps playback working; does not touch R2).
+      const canonical = `${ownStorageBaseUrl(env)}/api/media/${encodeURIComponent(objectId)}`;
+      if (item.streamUrl !== canonical && ownStorageObjectIdFromUrl(item.streamUrl || '', env) === objectId) {
+        item.streamUrl = canonical;
+      } else if (!item.streamUrl && objectId) {
+        item.streamUrl = canonical;
+      }
+      if (item.audioStorageProvider !== 'own') item.audioStorageProvider = 'own';
+      if (!item.audioObjectId) item.audioObjectId = objectId;
+      kept.push(item);
+    }
+    removedMissing = state.draft.items.length - kept.length;
+    state.draft.items = kept;
+    if (removedMissing > 0) {
+      state.draft = removeDeletedItemReferences(state.draft, removedMissingIds);
+    }
+    if (removedMissing > 0 || scan.source !== 'api') {
+      seenIds.clear(); seenObjectIds.clear(); seenUrls.clear();
+      for (const item of state.draft.items) {
+        if (item.id) seenIds.add(String(item.id));
+        if (item.streamUrl) seenUrls.add(String(item.streamUrl));
+        if (item.coverUrl) seenUrls.add(String(item.coverUrl));
+        for (const reference of itemOwnStorageReferences(item)) seenObjectIds.add(String(reference.objectId));
       }
     }
 
@@ -2519,6 +2558,7 @@ async function handleOwnStorageSync(env) {
 
     if (removedMissingIds.size) {
       const manifest = await loadRawContentManifest(env);
+      try { await createAttachedBuilderSnapshot(env, manifest, 'Before Own Storage sync cleanup'); } catch {}
       let manifestChanged = false;
       for (const field of ['songs', 'stations']) {
         if (!Array.isArray(manifest.data?.[field])) continue;
@@ -2536,6 +2576,14 @@ async function handleOwnStorageSync(env) {
         });
       }
       await saveAttachedBuilderTrash(env, trash);
+      // Remove stale Own Storage media ledger rows for objects no longer present.
+      try {
+        const ledger = await readMediaRecords(env);
+        const before = (ledger.records || []).length;
+        const missingOwn = new Set([...(trash.purgedOwnIds || [])].map(String));
+        ledger.records = (ledger.records || []).filter(r => !(r?.storage_provider === 'own' && missingOwn.has(String(r.object_id || ''))));
+        if (ledger.records.length !== before) await saveMediaRecords(env, ledger);
+      } catch {}
     }
 
     if (added || repaired.items || removedMissing) {
@@ -3272,23 +3320,21 @@ async function handleAttachedBuilderTrashDelete(request, env) {
     }
     collectOwnStorageObjectIds(remainingManifest, activeOwnIds);
 
-    // Move Own Storage files to provider Trash sequentially (prevents subrequest bursts / 503 on bulk deletes).
-    const movedOwnIds = new Set();
-    const movedOwnFiles = [];
+    // Permanently delete Own Storage files for removed Builder items (active storage + provider trash).
+    // Files still referenced by remaining draft/manifest items are kept. 404 = already gone.
+    // Fail clearly on real delete/auth/permission errors (no ghost success / no silent valid-song loss).
+    const deletedOwnIds = new Set();
+    const ownDeleteWarnings = [];
     for (const item of targets) {
       const refs = itemStorageReferences(item).filter(reference => reference.provider === 'own');
       for (const file of refs) {
-        if (activeOwnIds.has(file.objectId) || movedOwnIds.has(file.objectId)) continue;
-        try {
-          await callOwnStorageAction(env, `/api/files/${encodeURIComponent(file.objectId)}`, 'DELETE');
-          movedOwnIds.add(file.objectId);
-          movedOwnFiles.push(file.objectId);
-        } catch (error) {
-          for (const objectId of [...movedOwnFiles].reverse()) {
-            try { await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/restore`, 'POST'); } catch {}
-          }
-          throw error;
-        }
+        const objectId = String(file.objectId || '');
+        if (!objectId || activeOwnIds.has(objectId) || deletedOwnIds.has(objectId)) continue;
+        try { await callOwnStorageAction(env, `/api/files/${encodeURIComponent(objectId)}`, 'DELETE'); }
+        catch (error) { if (error.status !== 404) throw error; }
+        try { await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/permanent`, 'DELETE'); }
+        catch (error) { if (error.status !== 404) throw error; }
+        deletedOwnIds.add(objectId);
       }
     }
 
@@ -3302,10 +3348,12 @@ async function handleAttachedBuilderTrashDelete(request, env) {
       const files = [];
       for (const file of storageReferences) {
         if (file.provider === 'own') {
+          const oid = String(file.objectId || '');
+          const deletedNow = deletedOwnIds.has(oid);
           files.push({
-            provider: 'own', objectId: file.objectId, role: file.role,
-            missing: false, permanentlyDeleted: false,
-            inProviderTrash: !activeOwnIds.has(file.objectId),
+            provider: 'own', objectId: oid, role: file.role,
+            missing: deletedNow, permanentlyDeleted: deletedNow,
+            inProviderTrash: false,
           });
         } else {
           files.push({
@@ -3325,12 +3373,16 @@ async function handleAttachedBuilderTrashDelete(request, env) {
       });
     }
 
-    const nextTrash = { ...trash, items: [...entries.reverse(), ...trash.items] };
+    const nextTrash = {
+      ...trash,
+      items: [...entries.reverse(), ...trash.items],
+      purgedOwnIds: [...new Set([...(trash.purgedOwnIds || []).map(String), ...deletedOwnIds].filter(Boolean))],
+    };
     state.draft.items = state.draft.items.filter(candidate => !targetIdSet.has(String(candidate.id)));
     state.draft = removeDeletedItemReferences(state.draft, targetIdSet);
     state.draft.revision = (Number(state.draft.revision) || 0) + 1;
     if (removedFromLive && wasPublishedClean) state.publishedRevision = state.draft.revision;
-    if (removedFromLive) await createAttachedBuilderSnapshot(env, manifest, 'Before moving items to Trash');
+    if (removedFromLive) await createAttachedBuilderSnapshot(env, manifest, 'Before deleting items');
     await saveAttachedBuilderTrash(env, nextTrash);
     if (removedFromLive) {
       for (const field of ['songs', 'stations']) {
@@ -3344,6 +3396,15 @@ async function handleAttachedBuilderTrashDelete(request, env) {
         httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
       });
     }
+    // Best-effort ledger cleanup for permanently deleted Own Storage objects (keeps DB/ledger in sync).
+    if (deletedOwnIds.size) {
+      try {
+        const ledger = await readMediaRecords(env);
+        const before = (ledger.records || []).length;
+        ledger.records = (ledger.records || []).filter(r => !(r?.storage_provider === 'own' && deletedOwnIds.has(String(r.object_id || ''))));
+        if (ledger.records.length !== before) await saveMediaRecords(env, ledger);
+      } catch {}
+    }
     await saveAttachedBuilderState(env, state);
     return json({
       item: entries[0] || null,
@@ -3353,6 +3414,8 @@ async function handleAttachedBuilderTrashDelete(request, env) {
       draft: state.draft,
       publishedRevision: state.publishedRevision,
       removedFromLive,
+      deletedOwnFiles: deletedOwnIds.size,
+      ownDeleteWarnings,
     });
   } catch (error) {
     return json({ error: error.message }, 500);
