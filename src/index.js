@@ -1610,6 +1610,377 @@ async function handleOwnStorageTrashItem(request, env, objectId, action) {
   }
 }
 
+/* ---------- Own Storage Sync ----------
+   Scans the connected Own Storage service and imports its songs into the
+   draft as Own Storage items only. Cloudflare R2 keys, records, folders and
+   listings are never read or written here: each provider keeps its own sync,
+   management and delete flow, and a repeated sync never duplicates a song that
+   is already in the draft. */
+const OWN_STORAGE_FILE_LIST_PATHS = ['/api/files', '/api/media/list', '/api/list'];
+/* A Worker request may make at most 50 fetch subrequests on the free plan, so a
+   single sync probes the listing routes plus at most 40 not-yet-synced files.
+   Whatever is left is reported as `remaining` and picked up by the next run. */
+const OWN_STORAGE_SYNC_VERIFY_LIMIT = 40;
+const OWN_STORAGE_SYNC_VERIFY_CONCURRENCY = 5;
+const OWN_STORAGE_DRAFT_ITEM_LIMIT = 2000;
+const OWN_STORAGE_AUDIO_EXT = /\.(mp3|wav|ogg|oga|aac|m4a|flac|opus|webm|m3u8)$/i;
+const OWN_STORAGE_IMAGE_EXT = /\.(jpg|jpeg|png|webp|gif|avif|svg)$/i;
+const OWN_STORAGE_AUDIO_CATEGORY = new Set(['song', 'songs', 'audio', 'fm', 'music', 'track', 'tracks']);
+const OWN_STORAGE_IMAGE_CATEGORY = new Set(['thumbnail', 'thumbnails', 'image', 'images', 'cover', 'art']);
+const OWN_STORAGE_GENERIC_CATEGORIES = new Set([
+  ...OWN_STORAGE_AUDIO_CATEGORY,
+  ...OWN_STORAGE_IMAGE_CATEGORY,
+]);
+
+function splitOwnStoragePath(value) {
+  const raw = String(value || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const slash = raw.lastIndexOf('/');
+  return slash >= 0
+    ? { folder: raw.slice(0, slash), file: raw.slice(slash + 1) }
+    : { folder: '', file: raw };
+}
+
+function ownStorageFileKind(entry) {
+  const name = String(entry.name || '');
+  const mime = String(entry.contentType || '');
+  const category = String(entry.category || '').trim().toLowerCase();
+  if (OWN_STORAGE_AUDIO_EXT.test(name) || /^audio\//i.test(mime) || OWN_STORAGE_AUDIO_CATEGORY.has(category)) return 'audio';
+  if (OWN_STORAGE_IMAGE_EXT.test(name) || /^image\//i.test(mime) || OWN_STORAGE_IMAGE_CATEGORY.has(category)) return 'image';
+  return '';
+}
+
+function normalizeOwnStorageFileEntry(entry, env) {
+  if (!entry || typeof entry !== 'object') return null;
+  const objectId = findOwnStorageValue(entry, ['object_id', 'objectId', 'file_id', 'fileId', 'id']);
+  if (!objectId) return null;
+  const rawName = findOwnStorageValue(entry, ['name', 'filename', 'file_name', 'original_filename', 'key', 'path'])
+    || String(objectId);
+  const suppliedUrl = findOwnStorageValue(entry, ['url', 'media_url', 'mediaUrl', 'public_url', 'publicUrl', 'stream_url', 'streamUrl']);
+  let url = '';
+  if (suppliedUrl) {
+    try {
+      const parsed = new URL(suppliedUrl, ownStorageBaseUrl(env));
+      if (parsed.origin === ownStorageBaseUrl(env)) url = parsed.href;
+    } catch {
+      url = '';
+    }
+  }
+  if (!url) url = `${ownStorageBaseUrl(env)}/api/media/${encodeURIComponent(objectId)}`;
+  const parts = splitOwnStoragePath(rawName);
+  const file = {
+    objectId: String(objectId),
+    name: rawName,
+    folder: parts.folder,
+    baseName: parts.file,
+    category: findOwnStorageValue(entry, ['category', 'upload_category', 'folder', 'directory']) || '',
+    size: Number(entry.size ?? entry.file_size ?? entry.bytes) || 0,
+    url,
+    contentType: findOwnStorageValue(entry, ['content_type', 'contentType', 'mime', 'mimetype']) || '',
+    createdAt: findOwnStorageValue(entry, ['created_at', 'createdAt', 'uploaded_at', 'uploadedAt']) || '',
+  };
+  file.kind = ownStorageFileKind(file);
+  return file;
+}
+
+function ownStorageFileListEntries(data, env) {
+  const entries = Array.isArray(data) ? data
+    : Array.isArray(data?.items) ? data.items
+      : Array.isArray(data?.files) ? data.files
+        : Array.isArray(data?.objects) ? data.objects
+          : Array.isArray(data?.results) ? data.results
+            : null;
+  if (!entries) return null;
+  return entries.map(entry => normalizeOwnStorageFileEntry(entry, env)).filter(Boolean);
+}
+
+async function scanOwnStorageFiles(env) {
+  const resolved = await resolveOwnStorageApiKey(env);
+  if (!resolved.key) {
+    throw new Error('Own Storage is not connected. Save an API key in Settings → Storage, then run Own Storage Sync again.');
+  }
+  const apiKey = resolved.key;
+  const files = new Map();
+  const remember = file => {
+    if (file && file.objectId && !files.has(file.objectId)) files.set(file.objectId, file);
+  };
+  const warnings = [];
+  let source = 'ledger';
+
+  // 1) An active-file listing, when the service exposes one.
+  for (const path of OWN_STORAGE_FILE_LIST_PATHS) {
+    let response;
+    try {
+      response = await ownStorageRequest(apiKey, path, { method: 'GET' }, env);
+    } catch {
+      throw new Error('Could not reach Own Storage to scan its songs.');
+    }
+    if (response.status === 404 || response.status === 405) continue;
+    if (!response.ok) throw ownStorageHttpError(response, 'scan files');
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      // Not a file listing after all — keep looking, then fall back to the ledger.
+      continue;
+    }
+    const entries = ownStorageFileListEntries(data, env);
+    if (!entries) continue;
+    entries.forEach(remember);
+    source = 'api';
+    break;
+  }
+
+  // 2) Every Own Storage file this Builder recorded from the API, so songs
+  //    uploaded earlier are found even without an active-file listing.
+  const ledger = await readMediaRecords(env);
+  for (const record of ledger.records || []) {
+    if (record?.storage_provider !== 'own') continue;
+    remember(normalizeOwnStorageFileEntry({
+      object_id: record.object_id,
+      name: record.filename,
+      category: record.upload_category || record.category,
+      size: record.file_size,
+      url: record.media_url,
+      content_type: record.file_type,
+      created_at: record.created_at,
+    }, env));
+  }
+
+  if (source !== 'api') {
+    warnings.push('Own Storage exposes no active-file listing, so this scan covered every Own Storage file recorded by this Builder.');
+  }
+  return { files, source, warnings };
+}
+
+async function probeOwnStorageMedia(objectId, env) {
+  let response;
+  try {
+    response = await fetch(`${ownStorageBaseUrl(env)}/api/media/${encodeURIComponent(objectId)}`, {
+      headers: { Range: 'bytes=0-0' },
+    });
+  } catch {
+    return { reachable: false, ok: false, status: 0 };
+  }
+  if (response.body) await response.body.cancel().catch(() => {});
+  return { reachable: true, ok: response.ok, status: response.status };
+}
+
+function ownStorageItemId(objectId) {
+  const raw = String(objectId || '');
+  let hash = 5381;
+  for (let index = 0; index < raw.length; index++) hash = ((hash << 5) + hash + raw.charCodeAt(index)) >>> 0;
+  const slug = raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(-48);
+  return `own-${slug || 'file'}-${hash.toString(36)}`;
+}
+
+function ownStorageStem(name) {
+  const base = splitOwnStoragePath(name).file.replace(/\.[^.]+$/, '');
+  return base.replace(/^\d{10,}[-_ ]*/, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function ownStorageMovieFor(state, title) {
+  const wanted = String(title || '').trim();
+  if (!wanted) return null;
+  const movies = Array.isArray(state.draft.movies) ? state.draft.movies : [];
+  const existing = movies.find(movie => String(movie?.title || '').trim().toLowerCase() === wanted.toLowerCase());
+  if (existing) return existing;
+  const base = wanted.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'folder';
+  let slug = `own-${base}`;
+  let suffix = 1;
+  while (movies.some(movie => String(movie?.id) === slug)) slug = `own-${base}-${++suffix}`;
+  const movie = {
+    id: slug,
+    title: wanted,
+    year: '',
+    genre: '',
+    subtitle: '',
+    coverUrl: '',
+    rank: 100,
+    enabled: true,
+    itemIds: [],
+  };
+  movies.push(movie);
+  return movie;
+}
+
+function matchOwnStorageThumbnail(thumbnails, songStem, used) {
+  const bucket = songStem ? thumbnails.get(songStem) : null;
+  if (!bucket) return null;
+  const image = bucket.find(candidate => !used.has(candidate.objectId));
+  return image || null;
+}
+
+async function handleOwnStorageSync(env) {
+  try {
+    const [state, trash] = await Promise.all([
+      readAttachedBuilderState(env),
+      readAttachedBuilderTrash(env),
+    ]);
+    const scan = await scanOwnStorageFiles(env);
+    const warnings = [...scan.warnings];
+
+    // Files this Builder already deleted from Own Storage must not come back.
+    const unavailable = new Set((trash.purgedOwnIds || []).map(String));
+    for (const entry of trash.items || []) {
+      for (const file of entry.files || []) {
+        if (file?.provider === 'own' && file.objectId) unavailable.add(String(file.objectId));
+      }
+      for (const reference of itemOwnStorageReferences(entry.item || {})) unavailable.add(String(reference.objectId));
+    }
+
+    // Every Own Storage object already linked to a live item is skipped, so a
+    // repeated sync never duplicates a song.
+    const seenIds = new Set();
+    const seenObjectIds = new Set();
+    const seenUrls = new Set();
+    for (const item of state.draft.items) {
+      if (item.id) seenIds.add(String(item.id));
+      if (item.streamUrl) seenUrls.add(String(item.streamUrl));
+      if (item.coverUrl) seenUrls.add(String(item.coverUrl));
+      for (const reference of itemOwnStorageReferences(item)) seenObjectIds.add(String(reference.objectId));
+    }
+
+    const audio = [];
+    const images = [];
+    for (const file of scan.files.values()) {
+      if (unavailable.has(file.objectId)) continue;
+      if (seenObjectIds.has(file.objectId) || seenUrls.has(file.url)) continue;
+      if (file.kind === 'audio') audio.push(file);
+      else if (file.kind === 'image') images.push(file);
+    }
+    audio.sort((left, right) => String(left.createdAt || '').localeCompare(String(right.createdAt || '')));
+
+    // Confirm each not-yet-synced file still plays before it becomes a library
+    // item. The pass is bounded so one sync stays inside the Worker's
+    // subrequest budget; the next sync continues where this one stopped.
+    const verify = audio.slice(0, OWN_STORAGE_SYNC_VERIFY_LIMIT);
+    const available = [];
+    let limited = false;
+    for (let index = 0; index < verify.length; index += OWN_STORAGE_SYNC_VERIFY_CONCURRENCY) {
+      const batch = verify.slice(index, index + OWN_STORAGE_SYNC_VERIFY_CONCURRENCY);
+      const results = await Promise.all(batch.map(file => probeOwnStorageMedia(file.objectId, env)));
+      for (let offset = 0; offset < batch.length; offset++) {
+        const result = results[offset];
+        if (!result.reachable || result.status === 429 || result.status >= 500) {
+          limited = true;
+          break;
+        }
+        if (result.ok) available.push(batch[offset]);
+      }
+      if (limited) break;
+    }
+    if (audio.length > verify.length) limited = true;
+    if (limited && verify.length && !available.length) {
+      warnings.push('Own Storage could not confirm any file right now; run Own Storage Sync again to continue.');
+    }
+
+    const movies = Array.isArray(state.draft.movies) ? state.draft.movies : [];
+    state.draft.movies = movies;
+    const thumbnails = new Map();
+    for (const image of images) {
+      const stem = ownStorageStem(image.baseName);
+      if (!stem) continue;
+      if (!thumbnails.has(stem)) thumbnails.set(stem, []);
+      thumbnails.get(stem).push(image);
+    }
+    const usedThumbnails = new Set();
+
+    let added = 0;
+    for (const file of available) {
+      if (state.draft.items.length >= OWN_STORAGE_DRAFT_ITEM_LIMIT) {
+        warnings.push('The draft reached its 2,000-item limit; remove items, then run Own Storage Sync again.');
+        break;
+      }
+      const id = ownStorageItemId(file.objectId);
+      if (seenIds.has(id)) continue;
+      const songName = (file.baseName.replace(/\.[^.]+$/, '') || file.baseName || 'Own Storage song').trim();
+      const songStem = ownStorageStem(file.baseName);
+      const parentFolder = file.folder
+        ? file.folder.split('/').map(segment => segment.trim()).filter(Boolean).pop() || ''
+        : '';
+      const categoryKey = String(file.category || '').trim().toLowerCase();
+      // A custom Own Storage category doubles as the original folder name; the
+      // built-in upload categories stay generic and never become a movie folder.
+      const folderTitle = parentFolder
+        || (file.category && !OWN_STORAGE_GENERIC_CATEGORIES.has(categoryKey) ? String(file.category) : '');
+      const movie = folderTitle ? ownStorageMovieFor(state, folderTitle) : null;
+      const cover = matchOwnStorageThumbnail(thumbnails, songStem, usedThumbnails);
+      const item = {
+        id,
+        sourceId: '',
+        name: songName,
+        title: songName,
+        // The original folder or Own Storage category is kept verbatim.
+        category: folderTitle || file.category || 'Own Storage',
+        description: '',
+        mediaType: 'song',
+        format: /\.m3u8$/i.test(file.baseName) ? 'hls' : 'direct',
+        streamUrl: file.url,
+        coverUrl: cover ? cover.url : '',
+        audioStorageProvider: 'own',
+        audioObjectId: file.objectId,
+        coverStorageProvider: cover ? 'own' : '',
+        coverObjectId: cover ? cover.objectId : '',
+        lyrics: '',
+        sectionId: '',
+        originalUrl: '',
+        sourceNote: 'Own Storage upload',
+        testStatus: 'uploaded',
+        enabled: true,
+        featured: false,
+        featuredRank: 100,
+        libraryCategory: movie ? 'movie' : categoryKey === 'fm' ? 'fm' : 'song',
+        parentMovieId: movie ? movie.id : '',
+        publishDestination: movie ? `movie:${movie.id}` : (categoryKey === 'fm' ? 'fm' : 'songs'),
+        storageProvider: 'own',
+        // Original folder structure and metadata, preserved exactly.
+        storagePath: file.folder || file.category || '',
+        movie: movie ? movie.title : '',
+        ownStorageFile: {
+          objectId: file.objectId,
+          name: file.name,
+          path: file.folder,
+          category: file.category,
+          size: file.size,
+          createdAt: file.createdAt,
+          url: file.url,
+        },
+      };
+      state.draft.items.unshift(item);
+      seenIds.add(id);
+      seenObjectIds.add(file.objectId);
+      if (cover) {
+        seenObjectIds.add(cover.objectId);
+        usedThumbnails.add(cover.objectId);
+      }
+      added++;
+    }
+
+    if (added) {
+      state.draft.revision = (Number(state.draft.revision) || 0) + 1;
+      await saveAttachedBuilderState(env, state);
+    }
+
+    return json({
+      draft: state.draft,
+      publishedRevision: state.publishedRevision,
+      added,
+      scanned: scan.files.size,
+      verified: available.length,
+      remaining: Math.max(audio.length - verify.length, 0),
+      source: scan.source,
+      truncated: limited,
+      total: state.draft.items.length,
+      ownStorageItems: state.draft.items.filter(item =>
+        item.audioStorageProvider === 'own' || Boolean(ownStorageObjectIdFromUrl(item.streamUrl)),
+      ).length,
+      warnings,
+    });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
+
 async function createAttachedBuilderSnapshot(env, manifest, label) {
   if (!Object.keys(manifest.data || {}).length) return;
   const snapshotRequest = new Request('https://worker.internal/api/versions', {
@@ -3029,6 +3400,9 @@ export default {
         }
         if (url.pathname === '/api/admin/own-storage/reconcile' && request.method === 'POST') {
           return handleOwnStorageReconcile(env);
+        }
+        if (url.pathname === '/api/admin/own-storage/sync' && request.method === 'POST') {
+          return handleOwnStorageSync(env);
         }
         if (url.pathname === '/api/admin/own-storage/trash' &&
             (request.method === 'GET' || request.method === 'DELETE')) {

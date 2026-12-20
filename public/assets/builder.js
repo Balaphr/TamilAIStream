@@ -15,6 +15,9 @@ const paySymbol=s=>{
 };
 let csrf='',draft=null,publishedRevision=0,dirty=false,username='',currentTab='overview',editId=null,toastTimer,defaultStorageProvider='r2',itemAudioUpload=null,itemCoverUpload=null;
 let lib={query:'',filter:'all',page:1,size:15};
+/* Own Storage connection state for the Library's Own Storage section. Cached
+   briefly so search/filter re-renders do not re-query the Worker. */
+let ownStorageStatusCache=null,ownStorageStatusAt=0,ownStorageStatusLoading=null;
 /* Builder tabs — declared before boot() runs (boot is invoked mid-file);
    referencing this const earlier would throw a TDZ ReferenceError and leave
    the studio stuck on "Opening your studio…". */
@@ -110,6 +113,26 @@ $('#r2-sync-library')?.addEventListener('click',async e=>{
   notify(`${result.added} R2 upload(s) added; ${result.removed||0} missing item(s) removed.`);
  }catch(err){notify(err.message)}finally{button.disabled=false}
 });
+/* Own Storage Sync — scans the connected Own Storage API and imports its songs
+   into the separate Own Storage section. It never reads or writes Cloudflare
+   R2 keys, records or listings, and the Worker skips anything already linked,
+   so repeated runs never duplicate a song. */
+async function runOwnStorageSync(button){
+ if(!button)return;
+ const label=button.textContent;button.textContent='Syncing…';button.disabled=true;
+ try{
+  if(dirty&&!await saveDraft(false))return;
+  const result=await api('/api/admin/own-storage/sync',{method:'POST',body:{}});
+  draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;
+  renderAll();updateTrashBadge();
+  const warnings=Array.isArray(result.warnings)?result.warnings:[];
+  const extra=`${warnings.length?` ${warnings[0]}`:''}${result.truncated?` Run Own Storage Sync again to continue${Number(result.remaining)>0?` (${result.remaining} left)`:''}.`:''}`;
+  notify((result.added
+   ?`${result.added} Own Storage song(s) added; ${result.ownStorageItems} in the Own Storage section.`
+   :'Own Storage is already up to date — no new songs found.')+extra);
+ }catch(err){notify(err.message)}
+ finally{button.disabled=false;if(button.isConnected)button.textContent=label}
+}
 /* setTab lives with the session/role helpers near the bottom of this file. */
 function stats(){return {total:draft.items.length,visible:draft.items.filter(x=>x.enabled&&x.streamUrl).length,needs:draft.items.filter(x=>!x.streamUrl).length,songs:draft.items.filter(x=>x.mediaType==='song').length,featured:draft.items.filter(x=>x.featured&&x.enabled).length}}
 async function renderOverview(){
@@ -266,6 +289,63 @@ function renderLibrary(){
  }
  const pag=$('#library-pagination');if(pag)pag.innerHTML=`<span>${all.length} matching items across folders${filtering?' (search/filter active)':''}</span>`;
  bindImages($('#library-folders'));$('#sidebar-count').textContent=c.total;
+ renderOwnStorageLibrary();
+}
+/* ---------- Own Storage section in the Library ----------
+   A separate listing for songs that live in Own Storage. Its sync button, its
+   rows and its delete action only ever touch Own Storage files; Cloudflare R2
+   items stay in the folders above. */
+function ownStorageLibraryItems(){
+ if(!draft||!Array.isArray(draft.items))return[];
+ return draft.items.filter(x=>x.audioStorageProvider==='own'||isOwnStorageUrl(x.streamUrl||''));
+}
+function ensureOwnStorageStatus(){
+ if(ownStorageStatusCache&&Date.now()-ownStorageStatusAt<30000)return Promise.resolve(ownStorageStatusCache);
+ if(ownStorageStatusLoading)return ownStorageStatusLoading;
+ ownStorageStatusLoading=(async()=>{
+  try{ownStorageStatusCache=await api('/api/admin/own-storage/status')}
+  catch(err){ownStorageStatusCache={status:'error',configured:false,error:err.message}}
+  ownStorageStatusAt=Date.now();ownStorageStatusLoading=null;
+  renderOwnStorageLibrary();
+  return ownStorageStatusCache;
+ })();
+ return ownStorageStatusLoading;
+}
+function ownStorageRowHtml(x){
+ const file=x.ownStorageFile||{};
+ const objectId=x.audioObjectId||file.objectId||'';
+ const folder=x.storagePath||file.path||'';
+ const primary=x.movie||x.category||'—';
+ return `<tr>
+  <td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(x.name)}</b><small>${esc(objectId)}</small></div></div></td>
+  <td><div>${esc(primary)}</div>${folder&&folder!==primary?`<div style="margin-top:6px"><small>${esc(folder)}</small></div>`:''}</td>
+  <td><span class="source-tag direct">Own Storage</span></td>
+  <td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td>
+  <td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(x.name)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(x.name)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(x.name)}">${icon('trash')}</button></div></td>
+ </tr>`;
+}
+function renderOwnStorageLibrary(){
+ const host=$('#own-storage-library');if(!host)return;
+ if(!ownStorageStatusCache){
+  host.innerHTML=`<div class="library-panel own-storage-panel"><div class="panel-top"><div><h2>Own Storage</h2><p>Checking the Own Storage connection…</p></div></div></div>`;
+  ensureOwnStorageStatus();return;
+ }
+ const status=ownStorageStatusCache;
+ const connected=status.status==='connected';
+ const items=ownStorageLibraryItems();
+ const notice=status.status==='error'
+  ?`<p class="form-error" role="alert">${esc(status.error||'Own Storage could not be checked.')}</p>`
+  :'';
+ const head=`<div class="panel-top"><div><h2>Own Storage</h2><p>Songs synced from your connected Own Storage API — original names, folders and metadata kept as they are. Sync, edit and delete here never touch Cloudflare R2 files, folders or listings.</p></div><div class="own-storage-actions"><span class="pill ${connected?'coral':'muted'}">${connected?'Connected':'Disconnected'}</span><button type="button" class="button button-outline compact" data-own-storage-sync ${connected?'':'disabled'}>Own Storage Sync</button></div></div>`;
+ if(!connected){
+  host.innerHTML=`<div class="library-panel own-storage-panel">${head}${notice}<p class="empty-note" style="padding-bottom:15px">Connect Own Storage in <b>Settings → Storage</b>, then run <b>Own Storage Sync</b> to scan its songs into this section.</p></div>`;
+  bindImages(host);return;
+ }
+ const rows=items.length
+  ?items.map(ownStorageRowHtml).join('')
+  :'<tr><td colspan="5"><p class="empty-note">No Own Storage songs synced yet. Run <b>Own Storage Sync</b> to scan every song the connected Own Storage API reports.</p></td></tr>';
+ host.innerHTML=`<div class="library-panel own-storage-panel">${head}${notice}<div class="table-scroll"><table><thead><tr><th>OWN STORAGE SONG</th><th>MOVIE / FOLDER</th><th>SOURCE</th><th>VISIBILITY</th><th>ACTIONS</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+ bindImages(host);
 }
 async function updateTrashBadge(){
  const badge=$('#trash-badge');if(!badge||!csrf)return;
@@ -962,6 +1042,7 @@ $('#logout').addEventListener('click',async()=>{if(dirty&&!confirm('You have uns
 document.addEventListener('click',async e=>{
  const tab=e.target.closest('[data-tab]');if(tab&&draft){setTab(tab.dataset.tab);return}
  const close=e.target.closest('[data-close-dialog]');if(close){document.getElementById(close.dataset.closeDialog).close();return}
+ const ownSync=e.target.closest('[data-own-storage-sync]');if(ownSync){runOwnStorageSync(ownSync);return}
  const edit=e.target.closest('[data-edit]');if(edit){editItem(edit.dataset.edit);return}
  const restore=e.target.closest('[data-trash-restore]');if(restore){try{const result=await api('/api/admin/trash/restore',{method:'POST',body:{id:restore.dataset.trashRestore}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();await renderTrash();updateTrashBadge();notify('Item restored from Trash.')}catch(err){notify(err.message)}return}
  const purge=e.target.closest('[data-trash-purge]');if(purge){if(confirm('Permanently delete this Trash item and its unshared R2 or Own Storage files? This cannot be undone.')){try{const result=await api('/api/admin/trash/permanent-delete',{method:'POST',body:{id:purge.dataset.trashPurge}});await renderTrash();updateTrashBadge();notify(`Permanently deleted ${result.deletedItems} item(s) and ${result.deletedFiles} file(s). ${result.retainedSharedFiles} shared file(s) were kept.`)}catch(err){notify(err.message)}}return}
@@ -2516,6 +2597,7 @@ function renderStudioSettings(){
         status.textContent='Connected';status.className='pill coral';
         document.getElementById('own-storage-disconnect').disabled=false;
         message.hidden=false;message.className='fine-print full';message.textContent='Connection verified and key saved securely.';
+        ownStorageStatusCache=null;ownStorageStatusAt=0;renderOwnStorageLibrary();
         notify('Own Storage connected.');
       }catch(err){
         status.textContent='Error';status.className='pill danger';
@@ -2532,6 +2614,7 @@ function renderStudioSettings(){
         status.textContent='Disconnected';status.className='pill muted';input.placeholder='Enter your API key';input.value='';
         document.getElementById('own-storage-connect').disabled=false;
         noError(document.getElementById('own-storage-message'));
+        ownStorageStatusCache={status:'disconnected',configured:false};ownStorageStatusAt=Date.now();renderOwnStorageLibrary();
         notify('Own Storage disconnected. Stored files were not changed.');
       }catch(err){notify(err.message)}
       finally{button.disabled=false}
