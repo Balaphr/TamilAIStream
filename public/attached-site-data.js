@@ -90,6 +90,25 @@
             ...songs.map((item, index) => asSiteItem(item, 'song', index, featuredIds, hasExplicitFeatured))
         ].filter(Boolean);
         const savedSettings = global.DataStore?.getSiteSettings?.() || {};
+        const itemById = new Map(items.map(item => [String(item.id), item]));
+        const customSections = (Array.isArray(savedSettings.customSections) ? savedSettings.customSections : [])
+            .map(section => {
+                const ids = Array.isArray(section?.itemIds) ? section.itemIds : [];
+                const resolved = ids.map(id => itemById.get(String(id))).filter(Boolean);
+                return {
+                    id: String(section?.id || ''),
+                    title: String(section?.title || 'Section'),
+                    eyebrow: String(section?.eyebrow || ''),
+                    subtitle: String(section?.subtitle || ''),
+                    layout: section?.layout === 'grid' ? 'grid' : 'rail',
+                    visible: section?.visible !== false,
+                    rank: Number(section?.rank) || 100,
+                    itemIds: ids.map(id => String(id)),
+                    items: resolved,
+                };
+            })
+            .filter(section => section.id || section.title)
+            .sort((a, b) => (a.rank - b.rank) || String(a.title).localeCompare(String(b.title)));
         const plans = [
             { id: '99', key: 'plan99', title: 'Starter', tagline: 'Everything Tamil, ad-supported', features: ['All live FM stations', 'Limited song library', 'Standard stream start', 'Ad-supported'] },
             { id: '199', key: 'plan199', title: 'Plus', tagline: 'Unlimited songs, faster start', features: ['All live FM stations', 'Unlimited songs', 'Faster start, no pre-roll ads', 'Ad-supported'] },
@@ -149,7 +168,7 @@
             movies: readStore('getMoviesCollections'),
             upcoming: readStore('getUpcomingReleases'),
             directors: Array.isArray(savedSettings.directors) ? savedSettings.directors : [],
-            customSections: Array.isArray(savedSettings.customSections) ? savedSettings.customSections : [],
+            customSections,
             faq: Array.isArray(savedSettings.faq) ? savedSettings.faq : [],
             plans,
             access: {

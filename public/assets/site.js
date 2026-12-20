@@ -413,8 +413,13 @@ function render(){
     html+=radioSection();
   }
   else if(state.view!=='discover'||searching) html=radioSection();
-  else for(const id of s.sectionOrder||['featured','radio','songs']){
-    if(id==='songs'&&s.songsSection.visible){html+=songsSection();html+=customSections();html+=directorsSection();}
+  else {
+    let songsShown=false;
+    for(const id of s.sectionOrder||['featured','radio','songs']){
+      if(id==='songs'&&s.songsSection.visible){html+=songsSection();songsShown=true;}
+    }
+    html+=customSections();
+    if(songsShown) html+=directorsSection();
   }
   if(state.view==='discover'&&!searching&&s.moviesEnabled) html+=moviesSection();
   if(access.lockedSongs>0&&(state.view==='songs'||state.view==='discover')) html+=lockedTeaser();
@@ -2213,10 +2218,10 @@ if(!navigator.onLine)document.body.classList.add('is-offline');
    Custom homepage sections (studio-managed rows of hand-picked items)
    ========================================================================= */
 function customSections(){
-  const list=site.customSections||[];
+  const list=(site.customSections||[]).filter(sec=>sec&&sec.visible!==false);
   if(!list.length)return '';
   return list.map(sec=>{
-    const items=sec.items||[];
+    const items=(sec.items||[]).filter(Boolean);
     if(!items.length)return '';
     const body=sec.layout==='rail'
       ? `<div class="custom-rail">${items.map((it,i)=>card(it,i)).join('')}</div>`
