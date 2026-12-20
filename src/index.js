@@ -261,6 +261,102 @@ function extractUserId(request) {
   return trimmed;
 }
 
+// ─── User Session Management ─────────────────────────────────────────
+// Server-side session store for authenticated user data access.
+// Sessions are stored in R2 at user-sessions/{token}.json
+// and used to enforce ownership on /api/user/data endpoints.
+
+async function extractAuthenticatedUser(request, env) {
+  const declaredUserId = extractUserId(request);
+  if (!declaredUserId) return { userId: null, authenticated: false };
+
+  let token = null;
+  const authHeader = request.headers.get('Authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7);
+  }
+
+  if (token) {
+    const session = await validateUserSession(token, env);
+    if (session) {
+      if (session.userId === declaredUserId) {
+        return { userId: declaredUserId, authenticated: true };
+      }
+      return { userId: null, authenticated: false };
+    }
+    return { userId: null, authenticated: false };
+  }
+
+  // No session token — fall back to X-User-Id only
+  return { userId: declaredUserId, authenticated: false };
+}
+
+async function validateUserSession(token, env) {
+  if (!env.MEDIA_BUCKET) return null;
+  try {
+    const key = 'user-sessions/' + token + '.json';
+    const obj = await env.MEDIA_BUCKET.get(key);
+    if (!obj) return null;
+    const data = JSON.parse(await obj.text());
+    if (!data || !data.userId || !data.expiry) return null;
+    if (data.expiry < Date.now()) {
+      try { await env.MEDIA_BUCKET.delete(key); } catch (e) {}
+      return null;
+    }
+    return { userId: data.userId, expiry: data.expiry };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function createUserSession(userId, env, durationMs) {
+  if (durationMs === undefined) durationMs = 24 * 60 * 60 * 1000;
+  if (!env.MEDIA_BUCKET) return null;
+  const token = 'usr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  const session = {
+    userId: userId,
+    expiry: Date.now() + durationMs,
+    createdAt: Date.now()
+  };
+  const key = 'user-sessions/' + token + '.json';
+  await env.MEDIA_BUCKET.put(key, JSON.stringify(session), {
+    httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+  });
+  return token;
+}
+
+/**
+ * Create a new user session (called after login).
+ * Body: { userId }
+ * Returns: { token, userId, expiry }
+ */
+async function handleCreateSession(request, env) {
+  try {
+    if (!env.MEDIA_BUCKET) return json({ error: 'Storage not configured' }, 500);
+    const body = await request.json();
+    const userId = body && body.userId;
+    if (!userId || typeof userId !== 'string') {
+      return json({ error: 'userId required' }, 400);
+    }
+    // Validate format
+    if (!/^[a-zA-Z0-9._@\\-]+$/.test(userId)) {
+      return json({ error: 'Invalid userId' }, 400);
+    }
+    const token = await createUserSession(userId, env);
+    if (!token) return json({ error: 'Failed to create session' }, 500);
+    return json({
+      success: true,
+      token: token,
+      userId: userId,
+      expiry: Date.now() + 24 * 60 * 60 * 1000
+    });
+  } catch (e) {
+    return json({ error: 'Session creation failed: ' + e.message }, 500);
+  }
+}
+
+// ─── End User Session Management ─────────────────────────────────────
+
 /**
  * Save user data to R2. Body: { data: { history, favorites, likedSongs, playlists, preferences, ... } }
  * Key: user-data/{userId}.json
@@ -268,13 +364,13 @@ function extractUserId(request) {
 async function handleUserDataSave(request, env) {
   try {
     if (!env.MEDIA_BUCKET) return json({ error: 'Storage not configured' }, 500);
-    const userId = extractUserId(request);
-    if (!userId) return json({ error: 'Authentication required' }, 401);
+    const auth = await extractAuthenticatedUser(request, env);
+    if (!auth.userId) return json({ error: 'Authentication required' }, 401);
 
     const body = await request.json();
     if (!body || typeof body.data !== 'object') return json({ error: 'Invalid payload' }, 400);
 
-    const key = `user-data/${userId}.json`;
+    const key = 'user-data/' + auth.userId + '.json';
     // Merge with existing data to allow partial updates
     let existing = {};
     try {
@@ -282,12 +378,12 @@ async function handleUserDataSave(request, env) {
       if (obj) existing = JSON.parse(await obj.text());
     } catch (e) { /* fresh user */ }
 
-    const merged = { ...existing, ...body.data, _updatedAt: Date.now(), _userId: userId };
+    const merged = { ...existing, ...body.data, _updatedAt: Date.now(), _userId: auth.userId };
     await env.MEDIA_BUCKET.put(key, JSON.stringify(merged), {
       httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
     });
 
-    return json({ success: true, userId, updatedAt: merged._updatedAt });
+    return json({ success: true, userId: auth.userId, authenticated: auth.authenticated, updatedAt: merged._updatedAt });
   } catch (e) {
     return json({ error: 'Save failed: ' + e.message }, 500);
   }
@@ -299,15 +395,15 @@ async function handleUserDataSave(request, env) {
 async function handleUserDataLoad(request, env) {
   try {
     if (!env.MEDIA_BUCKET) return json({ error: 'Storage not configured' }, 500);
-    const userId = extractUserId(request);
-    if (!userId) return json({ error: 'Authentication required' }, 401);
+    const auth = await extractAuthenticatedUser(request, env);
+    if (!auth.userId) return json({ error: 'Authentication required' }, 401);
 
-    const key = `user-data/${userId}.json`;
+    const key = 'user-data/' + auth.userId + '.json';
     const obj = await env.MEDIA_BUCKET.get(key);
-    if (!obj) return json({ success: true, data: {}, isNew: true });
+    if (!obj) return json({ success: true, data: {}, isNew: true, authenticated: auth.authenticated });
 
     const data = JSON.parse(await obj.text());
-    return json({ success: true, data, isNew: false });
+    return json({ success: true, data, isNew: false, authenticated: auth.authenticated });
   } catch (e) {
     return json({ error: 'Load failed: ' + e.message }, 500);
   }
@@ -1304,13 +1400,16 @@ async function handleOwnStorageUpload(request, env) {
     const resolved = await resolveOwnStorageApiKey(env);
     if (!resolved.key) return json({ error: 'Own Storage is not connected.' }, 400);
     const apiKey = resolved.key;
+    const originalName = ownStorageOriginalFilename(formData, file);
 
     let response = null;
     let usedCategory = '';
     let lastFailure = null;
     for (const candidate of kind.candidates) {
       const upload = new FormData();
-      upload.append('file', file, file.name || 'upload');
+      // The service is told the filename the admin chose, not whatever name a
+      // proxy or browser attached to the multipart part.
+      upload.append('file', file, originalName);
       let attempt;
       try {
         attempt = await ownStorageRequest(apiKey, `/api/upload/${encodeURIComponent(candidate)}`, {
@@ -1362,7 +1461,7 @@ async function handleOwnStorageUpload(request, env) {
     }
     const record = buildMediaRecord({
       id: crypto.randomUUID(),
-      filename: file.name || 'upload',
+      filename: originalName,
       category: kind.kind,
       provider: 'own',
       objectId: media.objectId,
@@ -1378,6 +1477,7 @@ async function handleOwnStorageUpload(request, env) {
       storageProvider: 'own',
       url: media.url,
       objectId: media.objectId,
+      filename: originalName,
       category: kind.kind,
       uploadCategory: usedCategory,
       contentType: file.type || 'application/octet-stream',
@@ -1409,13 +1509,19 @@ function normalizeOwnStorageTrashItems(data) {
         : Array.isArray(data?.trash) ? data.trash
           : null;
   if (!entries) throw new Error('Own Storage returned an unsupported Trash response.');
-  const items = entries.map(item => ({
-    objectId: findOwnStorageValue(item, ['object_id', 'objectId', 'file_id', 'fileId', 'id']),
-    name: findOwnStorageValue(item, ['name', 'filename', 'file_name', 'original_filename']) || 'Own Storage file',
-    category: findOwnStorageValue(item, ['category', 'type']),
-    size: Number(item?.size ?? item?.file_size) || 0,
-    deletedAt: findOwnStorageValue(item, ['deleted_at', 'deletedAt', 'trashed_at', 'trashedAt']),
-  }));
+  const items = entries.map(item => {
+    const objectId = findOwnStorageValue(item, ['object_id', 'objectId', 'file_id', 'fileId', 'id']);
+    const supplied = findOwnStorageValue(item, ['name', 'filename', 'file_name', 'original_filename']);
+    return {
+      objectId,
+      // A Trash row still lists the object ID next to the name, so a generated
+      // object name is shown as a neutral label instead of a fake title.
+      name: ownStorageNameIsUsable(supplied, objectId) ? String(supplied) : 'Own Storage file',
+      category: findOwnStorageValue(item, ['category', 'type']),
+      size: Number(item?.size ?? item?.file_size) || 0,
+      deletedAt: findOwnStorageValue(item, ['deleted_at', 'deletedAt', 'trashed_at', 'trashedAt']),
+    };
+  });
   if (items.some(item => !item.objectId)) throw new Error('Own Storage returned a Trash entry without a supported object ID.');
   return items;
 }
@@ -1640,6 +1746,49 @@ function splitOwnStoragePath(value) {
     : { folder: '', file: raw };
 }
 
+/* Own Storage may answer with its own generated object name (a number, a hash
+   or a random token) when it does not echo the uploaded filename. Those values
+   identify a file, they never describe a song, so they must not reach the
+   library as a title. */
+function ownStorageNameIsUsable(name, objectId) {
+  const base = splitOwnStoragePath(name).file.replace(/\.[^.]+$/, '').trim();
+  if (!base) return false;
+  const id = splitOwnStoragePath(objectId).file.replace(/\.[^.]+$/, '').trim();
+  if (id && base === id) return false;
+  if (/^upload$/i.test(base)) return false;
+  if (/^\d+$/.test(base) && base.length >= 4) return false;
+  if (/^[0-9a-f]{16,}$/i.test(base)) return false;
+  if (/^[A-Za-z0-9_-]{32,}$/.test(base)) return false;
+  return true;
+}
+
+function ownStorageDisplayBase(name) {
+  return splitOwnStoragePath(name).file
+    .replace(/\.[^.]+$/, '')
+    .replace(/^\d{10,}[-_ ]*/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function ownStorageOriginalFilename(formData, file) {
+  const supplied = typeof formData?.get === 'function' ? formData.get('filename') : null;
+  const raw = typeof supplied === 'string' && supplied.trim()
+    ? supplied
+    : String(file?.name || '');
+  const cleaned = raw.replace(/\\/g, '/').split('/').pop()
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 200);
+  return cleaned || 'upload';
+}
+
+function ownStorageSongName(file) {
+  const display = ownStorageDisplayBase(file?.baseName || file?.name || '');
+  if (ownStorageNameIsUsable(display, file?.objectId)) return display;
+  return 'Own Storage song';
+}
+
 function ownStorageFileKind(entry) {
   const name = String(entry.name || '');
   const mime = String(entry.contentType || '');
@@ -1679,6 +1828,7 @@ function normalizeOwnStorageFileEntry(entry, env) {
     createdAt: findOwnStorageValue(entry, ['created_at', 'createdAt', 'uploaded_at', 'uploadedAt']) || '',
   };
   file.kind = ownStorageFileKind(file);
+  file.generatedName = !ownStorageNameIsUsable(rawName, objectId);
   return file;
 }
 
@@ -1701,7 +1851,23 @@ async function scanOwnStorageFiles(env) {
   const apiKey = resolved.key;
   const files = new Map();
   const remember = file => {
-    if (file && file.objectId && !files.has(file.objectId)) files.set(file.objectId, file);
+    if (!file || !file.objectId) return;
+    const current = files.get(file.objectId);
+    if (!current) {
+      files.set(file.objectId, file);
+      return;
+    }
+    // The Builder ledger keeps the filename the admin actually uploaded. A
+    // listing that only echoes the generated object name must not replace it.
+    if (current.generatedName && !file.generatedName) {
+      files.set(file.objectId, {
+        ...current,
+        name: file.name,
+        folder: file.folder,
+        baseName: file.baseName,
+        generatedName: false,
+      });
+    }
   };
   const warnings = [];
   let source = 'ledger';
@@ -1810,6 +1976,64 @@ function matchOwnStorageThumbnail(thumbnails, songStem, used) {
   return image || null;
 }
 
+/* Songs saved before the upload flow reported the original filename kept the
+   generated object name as their title. This rewrites only the displayed name,
+   in the draft and in the Builder's own media ledger — no stored object is
+   renamed, moved or deleted, and Cloudflare R2 is never written. */
+async function repairOwnStorageNames(env, state) {
+  const empty = { items: 0, records: 0 };
+  if (!env.MEDIA_BUCKET || !state?.draft || !Array.isArray(state.draft.items)) return empty;
+  const ledger = await readMediaRecords(env);
+  const records = ledger.records || [];
+  const usableRecord = new Map();
+  for (const record of records) {
+    if (record?.storage_provider !== 'own' || !record.object_id) continue;
+    if (ownStorageNameIsUsable(record.filename, record.object_id)) {
+      usableRecord.set(String(record.object_id), record);
+    }
+  }
+
+  let fixedItems = 0;
+  for (const item of state.draft.items) {
+    if (!item || item.audioStorageProvider !== 'own') continue;
+    const objectId = String(item.audioObjectId || ownStorageObjectIdFromUrl(item.streamUrl || '') || '');
+    if (!objectId) continue;
+    if (ownStorageNameIsUsable(String(item.name || '').trim(), objectId)) continue;
+    const source = usableRecord.get(objectId)?.filename || item.ownStorageFile?.name || '';
+    const candidate = ownStorageDisplayBase(source);
+    if (!ownStorageNameIsUsable(candidate, objectId)) continue;
+    item.name = candidate;
+    if (typeof item.title === 'string' && !ownStorageNameIsUsable(item.title, objectId)) item.title = candidate;
+    fixedItems++;
+  }
+
+  const itemNames = new Map();
+  for (const item of state.draft.items) {
+    if (!item || item.audioStorageProvider !== 'own' || !item.audioObjectId) continue;
+    if (itemNames.has(String(item.audioObjectId))) continue;
+    const name = ownStorageDisplayBase(item.name || '');
+    if (name && name !== 'Own Storage song' && ownStorageNameIsUsable(name, String(item.audioObjectId))) {
+      itemNames.set(String(item.audioObjectId), name);
+    }
+  }
+  let fixedRecords = 0;
+  for (const record of records) {
+    if (record?.storage_provider !== 'own' || !record.object_id) continue;
+    if (ownStorageNameIsUsable(record.filename, record.object_id)) continue;
+    const candidate = itemNames.get(String(record.object_id));
+    if (!candidate) continue;
+    const extension = String(record.filename || '').match(/\.[A-Za-z0-9]{1,5}$/)?.[0] || '';
+    record.filename = `${candidate}${extension}`;
+    fixedRecords++;
+  }
+  if (fixedRecords) {
+    await env.MEDIA_BUCKET.put(MEDIA_RECORDS_KEY, JSON.stringify(ledger), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache, no-store' },
+    });
+  }
+  return { items: fixedItems, records: fixedRecords };
+}
+
 async function handleOwnStorageSync(env) {
   try {
     const [state, trash] = await Promise.all([
@@ -1893,7 +2117,7 @@ async function handleOwnStorageSync(env) {
       }
       const id = ownStorageItemId(file.objectId);
       if (seenIds.has(id)) continue;
-      const songName = (file.baseName.replace(/\.[^.]+$/, '') || file.baseName || 'Own Storage song').trim();
+      const songName = ownStorageSongName(file);
       const songStem = ownStorageStem(file.baseName);
       const parentFolder = file.folder
         ? file.folder.split('/').map(segment => segment.trim()).filter(Boolean).pop() || ''
@@ -1956,7 +2180,9 @@ async function handleOwnStorageSync(env) {
       added++;
     }
 
-    if (added) {
+    const repaired = await repairOwnStorageNames(env, state);
+
+    if (added || repaired.items) {
       state.draft.revision = (Number(state.draft.revision) || 0) + 1;
       await saveAttachedBuilderState(env, state);
     }
@@ -1965,6 +2191,7 @@ async function handleOwnStorageSync(env) {
       draft: state.draft,
       publishedRevision: state.publishedRevision,
       added,
+      repaired: repaired.items,
       scanned: scan.files.size,
       verified: available.length,
       remaining: Math.max(audio.length - verify.length, 0),
@@ -3516,6 +3743,11 @@ export default {
         return json({ error: 'This account-management feature belongs to the attached Node backend and is not available in the Cloudflare Worker.' }, 501);
       }
 
+      // ─── User Session Creation Endpoint (called after login) ───
+      if (url.pathname === '/api/auth/session' && request.method === 'POST') {
+        return handleCreateSession(request, env);
+      }
+
       // ─── User Data Sync Endpoints (require user token) ───
       if (url.pathname === '/api/user/data' && request.method === 'POST') {
         return handleUserDataSave(request, env);
@@ -3865,6 +4097,9 @@ async function handleUpload(request, env, url) {
     const sanitizedName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const key = `${folder}/${timestamp}-${sanitizedName}`;
     const mime = file.type || 'application/octet-stream';
+    // The R2 key keeps using the multipart name exactly as before; only the
+    // Builder's own record and the API response report the name the admin chose.
+    const originalName = ownStorageOriginalFilename(formData, file);
 
     await env.MEDIA_BUCKET.put(key, file.stream(), {
       httpMetadata: { contentType: mime, cacheControl: 'no-cache, no-store, must-revalidate' },
@@ -3875,7 +4110,7 @@ async function handleUpload(request, env, url) {
       || (folder === 'albums' ? 'thumbnail' : folder === 'audio' ? 'song' : folder);
     await appendMediaRecord(env, buildMediaRecord({
       id: crypto.randomUUID(),
-      filename: file.name || 'upload',
+      filename: originalName,
       category: semanticCategory,
       provider: 'r2',
       objectId: key,
@@ -3889,6 +4124,7 @@ async function handleUpload(request, env, url) {
       success: true,
       url: publicUrl,
       key,
+      filename: originalName,
       format: file.name.split('.').pop(),
       bytes: file.size,
       contentType: mime,

@@ -242,7 +242,8 @@ function libraryFolderOpen(key){
 }
 function libraryMovieFolderKey(id){return 'movie:'+id}
 function libraryRowHtml(x){
- return `<tr><td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(x.name)}</b><small>${esc(x.sourceId?'APP ID '+x.sourceId:'CUSTOM ITEM')} ${x.featured?' · FEATURED':''}</small></div></div></td><td>${esc(x.category)}</td><td><div>${x.mediaType==='song'?'Song / recording':'Live radio'}</div><div style="margin-top:6px">${sourceTag(x)}</div></td><td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td><td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(x.name)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(x.name)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(x.name)}">${icon('trash')}</button></div></td></tr>`;
+ const label=(x.audioStorageProvider==='own'||x.ownStorageFile)?ownStorageSongLabel(x):(x.name||'');
+ return `<tr><td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(label)}</b><small>${esc(x.sourceId?'APP ID '+x.sourceId:'CUSTOM ITEM')} ${x.featured?' · FEATURED':''}</small></div></div></td><td>${esc(x.category)}</td><td><div>${x.mediaType==='song'?'Song / recording':'Live radio'}</div><div style="margin-top:6px">${sourceTag(x)}</div></td><td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td><td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(label)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(label)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(label)}">${icon('trash')}</button></div></td></tr>`;
 }
 function libraryFolderTable(title,subtitle,items,actionsHtml,open){
  const rows=items.length?items.map(libraryRowHtml).join(''):'<tr><td colspan="5" style="padding:22px;text-align:center;color:#a69aa4">No matching items in this folder.</td></tr>';
@@ -311,19 +312,31 @@ function ensureOwnStorageStatus(){
  })();
  return ownStorageStatusLoading;
 }
-function ownStorageRowHtml(x){
- const file=x.ownStorageFile||{};
- const objectId=x.audioObjectId||file.objectId||'';
- const folder=x.storagePath||file.path||'';
- const primary=x.movie||x.category||'—';
- return `<tr>
-  <td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(x.name)}</b><small>${esc(objectId)}</small></div></div></td>
-  <td><div>${esc(primary)}</div>${folder&&folder!==primary?`<div style="margin-top:6px"><small>${esc(folder)}</small></div>`:''}</td>
-  <td><span class="source-tag direct">Own Storage</span></td>
-  <td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td>
-  <td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(x.name)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(x.name)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(x.name)}">${icon('trash')}</button></div></td>
- </tr>`;
-}
+   function ownStorageSongLabel(x){
+    const file=x.ownStorageFile||{};
+    const id=String(x.audioObjectId||file.objectId||'');
+    const clean=value=>String(value||'').replace(/\\/g,'/').split('/').pop().replace(/\.[^.]+$/,'').replace(/^\d{10,}[-_ ]*/,'').trim();
+    for(const source of [x.name,file.name]){
+     const base=clean(source);
+     if(!base||base===id||/^\d{4,}$/.test(base)||/^[0-9a-f]{16,}$/i.test(base)||/^[A-Za-z0-9_-]{32,}$/.test(base)||base.toLowerCase()==='upload')continue;
+     return base;
+    }
+    return clean(x.name)||'Own Storage song';
+   }
+   function ownStorageRowHtml(x){
+    const file=x.ownStorageFile||{};
+    const objectId=x.audioObjectId||file.objectId||'';
+    const folder=x.storagePath||file.path||'';
+    const primary=x.movie||x.category||'-';
+    const label=ownStorageSongLabel(x);
+    return `<tr>
+     <td><div class="table-item"><img src="${esc(x.coverUrl||fallback)}" alt="" loading="lazy"><div><b>${esc(label)}</b><small>${esc(objectId)}</small></div></div></td>
+     <td><div>${esc(primary)}</div>${folder&&folder!==primary?`<div style="margin-top:6px"><small>${esc(folder)}</small></div>`:''}</td>
+     <td><span class="source-tag direct">Own Storage</span></td>
+     <td><span class="visibility ${x.enabled?'visible':''}"><i></i>${x.enabled?'Visible':'Hidden'}</span></td>
+     <td><div class="row-actions"><button data-edit="${esc(x.id)}" title="Edit" aria-label="Edit ${esc(label)}">${icon('edit')}</button><button data-toggle="${esc(x.id)}" title="${x.enabled?'Hide':'Show'}" aria-label="${x.enabled?'Hide':'Show'} ${esc(label)}">${icon('eye')}</button><button data-delete="${esc(x.id)}" class="delete" title="Delete" aria-label="Delete ${esc(label)}">${icon('trash')}</button></div></td>
+    </tr>`;
+   }
 function renderOwnStorageLibrary(){
  const host=$('#own-storage-library');if(!host)return;
  if(!ownStorageStatusCache){
@@ -401,7 +414,7 @@ function editItem(id,defaultType='radio',presetDestination=''){
  const x=id?draft.items.find(a=>a.id===id):null;editId=x?.id||null;
  $('#item-dialog-title').textContent=x?`Edit ${x.mediaType==='song'?'song':'station'}`:defaultType==='song'?'Add a song':'Add to your library';
  $('#item-name-label').textContent=x?.mediaType==='song'||defaultType==='song'?'Song title':'Name';
- $('#item-name').value=x?.name||'';$('#item-category').value=x?.category||'';$('#item-description').value=x?.description||'';
+   $('#item-name').value=(x?((x.audioStorageProvider==='own'||x.ownStorageFile)?ownStorageSongLabel(x):x.name||''):'')||'';$('#item-category').value=x?.category||'';$('#item-description').value=x?.description||'';
  $('#item-type').value=x?.mediaType||defaultType;$('#item-format').value=x?.format||'direct';$('#item-url').value=x?.streamUrl||'';$('#item-cover').value=x?.coverUrl||'';$('#item-lyrics').value=x?.lyrics||'';
  const currentAudioProvider=x?.audioStorageProvider||(isR2MediaUrl(x?.streamUrl||'')?'r2':isOwnStorageUrl(x?.streamUrl||'')?'own':'');
  $('#item-storage-provider').value=x?currentAudioProvider:'';
@@ -547,15 +560,15 @@ async function uploadFile(file,kind,provider=defaultStorageProvider,destinationP
  const limit=kind==='audio'?50*1024*1024:8*1024*1024;
  if(file.size>limit)throw new Error(kind==='audio'?'Audio files must be 50 MB or smaller.':'Images must be 8 MB or smaller.');
  const category=uploadCategoryFor(kind);
- if(provider==='own'){
-  const body=new FormData();body.append('category',category);body.append('file',file);
-  return uploadWithProgress('/api/admin/own-storage/upload',body,setUploadProgress);
- }
+  if(provider==='own'){
+   const body=new FormData();body.append('category',category);body.append('filename',file.name||'upload');body.append('file',file);
+   return uploadWithProgress('/api/admin/own-storage/upload',body,setUploadProgress);
+  }
  if(provider!=='r2')throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');
  const baseFolder=kind==='audio'?'audio':'albums';
  const folder=sanitizeStoragePath(destinationPath,baseFolder)||baseFolder;
- const body=new FormData();body.append('folder',folder);body.append('category',category);body.append('file',file);
- return uploadWithProgress('/api/upload',body,setUploadProgress);
+  const body=new FormData();body.append('folder',folder);body.append('category',category);body.append('filename',file.name||'upload');body.append('file',file);
+  return uploadWithProgress('/api/upload',body,setUploadProgress);
 }
 
 /* ---------- AI song upload: ZIP extraction + metadata detection ---------- */
@@ -738,7 +751,7 @@ async function detectSongMetadata(file){
 }
 
 
-$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading audio…');const __f=e.target.files[0];const out=await uploadFile(__f,'audio',provider,document.getElementById('item-storage-path')?.value||'');itemAudioUpload={url:out.url,provider,objectId:out.objectId||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.');try{const md=await detectSongMetadata(__f);const fillOnly=(id,val)=>{const el=document.getElementById(id);if(el&&!el.value&&val)el.value=val};fillOnly('item-artist',md.artist);fillOnly('item-movie',md.movie);fillOnly('item-director',md.director);fillOnly('item-singer',md.singer);fillOnly('item-year',md.year);fillOnly('item-duration',md.duration);if(md.language){const el=document.getElementById('item-language');if(el&&!el.value)el.value=md.language}if(md.genre){const el=document.getElementById('item-genre');if(el&&!el.value)el.value=md.genre}if(!document.getElementById('item-name').value&&md.title)document.getElementById('item-name').value=md.title}catch{}}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
+$('#item-audio-upload').addEventListener('change',async e=>{try{const provider=$('#item-storage-provider').value;if(!provider)throw new Error('Choose Cloudflare R2 or Own Storage before uploading.');showUploadProgress('Uploading audio…');const __f=e.target.files[0];const out=await uploadFile(__f,'audio',provider,document.getElementById('item-storage-path')?.value||'');itemAudioUpload={url:out.url,provider,objectId:out.objectId||'',filename:out.filename||''};$('#item-url').value=out.url;$('#item-format').value='direct';notify('Audio uploaded. Save this item to your draft.');try{const md=await detectSongMetadata(__f);const fillOnly=(id,val)=>{const el=document.getElementById(id);if(el&&!el.value&&val)el.value=val};fillOnly('item-artist',md.artist);fillOnly('item-movie',md.movie);fillOnly('item-director',md.director);fillOnly('item-singer',md.singer);fillOnly('item-year',md.year);fillOnly('item-duration',md.duration);if(md.language){const el=document.getElementById('item-language');if(el&&!el.value)el.value=md.language}if(md.genre){const el=document.getElementById('item-genre');if(el&&!el.value)el.value=md.genre}const nameEl=document.getElementById('item-name');if(nameEl&&!nameEl.value){const label=(md.title||String(out.filename||'').replace(/\.[^.]+$/,'').replace(/^\d{10,}[-_ ]*/,'').trim());if(label)nameEl.value=label}}catch{}}catch(err){error($('#item-error'),err.message)}finally{hideUploadProgress();e.target.value=''}});
 /* ---------- bulk queue, publish location, destination sync ---------- */
 function syncDestinationProvider(from){
  const dest=document.getElementById('item-storage-provider-destination');

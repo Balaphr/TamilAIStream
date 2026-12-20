@@ -11,6 +11,7 @@
 window.UserDataSync = (function () {
     const SYNC_DEBOUNCE_MS = 2000;
     const API_BASE = '';
+    const SESSION_TOKEN_KEY = 'tamilAIStream_session_token';
     let _currentUserId = null;
     let _syncTimer = null;
     let _loadedFromServer = false;
@@ -63,7 +64,15 @@ window.UserDataSync = (function () {
         try {
             if (typeof Auth !== 'undefined' && Auth.currentUser) {
                 const user = Auth.currentUser();
-                if (user && !user.isGuest) {
+                if (user) {
+                    if (user.isGuest) {
+                        // Guest users get a unique session-scoped ID
+                        const guestSessionId = Auth.getGuestSessionId
+                            ? Auth.getGuestSessionId()
+                            : 'guest';
+                        _currentUserId = 'guest_' + String(guestSessionId).replace(/[^a-zA-Z0-9._@-]/g, '_');
+                        return _currentUserId;
+                    }
                     _currentUserId = user.uid || user.email;
                     return _currentUserId;
                 }
@@ -75,12 +84,11 @@ window.UserDataSync = (function () {
     /**
      * Get a user-scoped localStorage key.
      * If user is logged in, appends userId suffix.
-     * If guest, returns the base key (but guest data is isolated by
-     * being ephemeral — cleared on logout).
+     * If guest, uses unique guest session ID for isolation.
      */
     function scopedKey(baseKey) {
         const userId = _getUserId();
-        if (!userId) return baseKey + '_guest';
+        if (!userId) return baseKey + '_guest_unknown';
         return baseKey + '_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     }
 
@@ -93,15 +101,15 @@ window.UserDataSync = (function () {
         const userId = _getUserId();
         const scoped = localStorage.getItem(scopedKey(baseKey));
         if (userId) {
-            // Logged in: ensure global key shows this user's data
+            // Logged in or guest: ensure global key shows this user's data
             if (scoped !== null) {
                 localStorage.setItem(baseKey, scoped);
             } else {
-                // First time — clear any stale data from previous user
+                // First time — clear any stale data from previous user/guest
                 localStorage.removeItem(baseKey);
             }
         } else {
-            // Guest: remove stale data, use scoped guest key
+            // No user at all: remove stale data
             localStorage.removeItem(baseKey);
         }
     }
@@ -178,12 +186,18 @@ window.UserDataSync = (function () {
         if (!userId) return; // Don't sync guest data
         try {
             const data = _readLocalData();
+            const headers = {
+                'Content-Type': 'application/json',
+                'X-User-Id': userId,
+            };
+            // Include session token for server-side ownership verification
+            const sessionToken = localStorage.getItem(SESSION_TOKEN_KEY);
+            if (sessionToken) {
+                headers['Authorization'] = 'Bearer ' + sessionToken;
+            }
             const resp = await fetch(API_BASE + '/api/user/data', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-User-Id': userId,
-                },
+                headers: headers,
                 body: JSON.stringify({ data }),
             });
             if (resp.ok) {
@@ -207,9 +221,15 @@ window.UserDataSync = (function () {
             return false;
         }
         try {
+            const headers = { 'X-User-Id': userId };
+            // Include session token for server-side ownership verification
+            const sessionToken = localStorage.getItem(SESSION_TOKEN_KEY);
+            if (sessionToken) {
+                headers['Authorization'] = 'Bearer ' + sessionToken;
+            }
             const resp = await fetch(API_BASE + '/api/user/data', {
                 method: 'GET',
-                headers: { 'X-User-Id': userId },
+                headers: headers,
             });
             if (!resp.ok) {
                 console.warn('[UserDataSync] Server load failed:', resp.status);
@@ -276,10 +296,26 @@ window.UserDataSync = (function () {
         for (const baseKey of LEGACY_SHARED_KEYS) {
             localStorage.removeItem(baseKey);
         }
-        // Clear scoped guest key
+        // Clear scoped guest key (both old '_guest' and new unique session IDs)
         for (const baseKey of Object.values(USER_SCOPED_KEYS)) {
             localStorage.removeItem(baseKey + '_guest');
+            localStorage.removeItem(baseKey + '_guest_unknown');
         }
+        // Also clear any guest-scoped keys with session IDs
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (!key) continue;
+                for (const baseKey of Object.values(USER_SCOPED_KEYS)) {
+                    if (key.startsWith(baseKey + '_guest_') && key !== baseKey + '_guest_unknown') {
+                        localStorage.removeItem(key);
+                        // Don't increment i since we removed an item
+                        i--;
+                        break;
+                    }
+                }
+            }
+        } catch (e) {}
         // Clear in-memory caches that hold the previous user's data
         _currentUserId = null;
         _loadedFromServer = false;

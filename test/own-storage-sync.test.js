@@ -161,6 +161,47 @@ async function connectOwn(env, token) {
   assert.equal(connected.response.status, 200);
 }
 
+/* Mocks the Own Storage upload + playback routes and records what the service
+   was actually told, so a test can assert the filename that left this Builder. */
+function ownUploadMock({ sequence = [] } = {}) {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  let counter = 0;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    const method = init.method || 'GET';
+    const headers = new Headers(init.headers || {});
+    let sentName = '';
+    if (init.body && typeof init.body.get === 'function') {
+      const sent = init.body.get('file');
+      if (sent && typeof sent.name === 'string') sentName = sent.name;
+    }
+    calls.push({ method, path: url.pathname, apiKey: headers.get('x-api-key'), sentName });
+    if (url.pathname === '/api/verify') return new Response(null, { status: 200 });
+    if (url.pathname.startsWith('/api/upload/')) {
+      const objectId = sequence[counter++] || `up-${counter}`;
+      return Response.json({ object_id: objectId, url: `${OWN_BASE}/api/media/${objectId}`, name: sentName });
+    }
+    if (url.pathname.startsWith('/api/media/')) return new Response('x', { status: 206 });
+    if (url.pathname === '/api/trash' && method === 'GET') return Response.json([]);
+    return new Response(null, { status: 404 });
+  };
+  return { calls, restore: () => { globalThis.fetch = originalFetch; } };
+}
+
+async function uploadOwnFile(env, token, { filename, category = 'song', declared = filename } = {}) {
+  const body = new FormData();
+  if (category) body.append('category', category);
+  if (declared !== undefined) body.append('filename', declared);
+  body.append('file', new File([new Uint8Array([1, 2, 3, 4])], filename, { type: 'audio/mpeg' }));
+  const response = await worker.fetch(new Request('https://test.local/api/admin/own-storage/upload', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body,
+  }), env);
+  return { response, data: await response.json() };
+}
+
 test('Own Storage Sync imports ledger songs with the original folder, movie and cover', async () => {
   const r2Item = r2Song('song-r2', 'R2 Song');
   const { bucket, env, token } = await setup([r2Item]);
@@ -399,6 +440,178 @@ test('Own Storage Sync leaves files that no longer play out of the library', asy
     assert.equal(sync.data.truncated, false);
     assert.equal(sync.data.ownStorageItems, 1);
     assert.equal(sync.data.draft.items[0].audioObjectId, 'audio-live');
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage upload keeps the original song filename in the database and the API', async () => {
+  const { bucket, env, token } = await setup([]);
+  const mock = ownUploadMock({ sequence: ['up-1', 'up-2'] });
+  try {
+    await connectOwn(env, token);
+    const first = await uploadOwnFile(env, token, { filename: 'Ponniyin Selvan - Thalaattu.mp3' });
+    assert.equal(first.response.status, 200);
+    assert.equal(first.data.success, true);
+    assert.equal(first.data.filename, 'Ponniyin Selvan - Thalaattu.mp3');
+    assert.equal(first.data.objectId, 'up-1');
+    assert.equal(first.data.url, `${OWN_BASE}/api/media/up-1`);
+
+    const second = await uploadOwnFile(env, token, { filename: 'Kadal - Oru Thalai Ragam.mp3' });
+    assert.equal(second.response.status, 200);
+    assert.equal(second.data.filename, 'Kadal - Oru Thalai Ragam.mp3');
+    assert.equal(second.data.objectId, 'up-2');
+
+    // The Own Storage service itself received the real filename too.
+    const uploads = mock.calls.filter(call => call.path.startsWith('/api/upload/'));
+    assert.deepEqual(uploads.map(call => call.sentName), [
+      'Ponniyin Selvan - Thalaattu.mp3',
+      'Kadal - Oru Thalai Ragam.mp3',
+    ]);
+
+    const ledger = await readJson(bucket, 'builder-media-records.json');
+    assert.deepEqual(ledger.records.map(record => [record.object_id, record.filename]), [
+      ['up-1', 'Ponniyin Selvan - Thalaattu.mp3'],
+      ['up-2', 'Kadal - Oru Thalai Ragam.mp3'],
+    ]);
+    assert.equal(ledger.records.every(record => record.storage_provider === 'own'), true);
+
+    // Cloudflare R2 keys were never created by an Own Storage upload.
+    assert.equal([...bucket.objects.keys()].some(key => /^(audio|albums|songs|fm)\//.test(key)), false);
+    assert.equal((await readJson(bucket, 'content-manifest.json')).data.songs.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage upload still records the song name when the multipart name is not the song', async () => {
+  const { bucket, env, token } = await setup([]);
+  const mock = ownUploadMock({ sequence: ['up-lost-name'] });
+  try {
+    await connectOwn(env, token);
+    // The part filename a proxy or browser hands over ("blob") is not a song
+    // name; the explicit filename field the Builder sends is what must win.
+    const sent = await uploadOwnFile(env, token, { filename: 'blob', declared: 'Get Life Thaai.mp3' });
+    assert.equal(sent.response.status, 200);
+    assert.equal(sent.data.filename, 'Get Life Thaai.mp3');
+    assert.equal(sent.data.objectId, 'up-lost-name');
+
+    const ledger = await readJson(bucket, 'builder-media-records.json');
+    assert.equal(ledger.records[0].filename, 'Get Life Thaai.mp3');
+    assert.equal(mock.calls.filter(call => call.path.startsWith('/api/upload/'))[0].sentName, 'Get Life Thaai.mp3');
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage Sync never turns a generated object name into a song title', async () => {
+  const { bucket, env, token } = await setup([]);
+  await seedLedger(bucket, [ownRecord('gen-1', 'Ponniyin Selvan/Thalaattu.mp3', 'song')]);
+  const mock = ownSyncMock({
+    files: {
+      items: [
+        {
+          object_id: 'gen-1',
+          name: 'gen-1',
+          category: 'audio',
+          url: `${OWN_BASE}/api/media/gen-1`,
+          content_type: 'audio/mpeg',
+          size: 2048,
+          created_at: '2026-03-04T05:06:07.000Z',
+        },
+        { object_id: 'gen-2', name: '1712345678901', category: 'audio', content_type: 'audio/mpeg' },
+      ],
+    },
+  });
+  try {
+    await connectOwn(env, token);
+    const sync = await request(env, '/api/admin/own-storage/sync', 'POST', {}, token);
+    assert.equal(sync.response.status, 200);
+
+    // The listing only echoes the object ID, so the ledger's uploaded filename wins.
+    const first = sync.data.draft.items.find(item => item.audioObjectId === 'gen-1');
+    assert.ok(first);
+    assert.equal(first.name, 'Thalaattu');
+    assert.equal(first.name.includes('gen-1'), false);
+    assert.equal(first.category, 'Ponniyin Selvan');
+    assert.equal(first.ownStorageFile.name, 'Ponniyin Selvan/Thalaattu.mp3');
+
+    // Nothing recoverable: a neutral label, never the ID or the timestamp.
+    const second = sync.data.draft.items.find(item => item.audioObjectId === 'gen-2');
+    assert.ok(second);
+    assert.equal(second.name, 'Own Storage song');
+    assert.equal(second.name.includes('1712345678901'), false);
+    assert.equal(second.name.includes('gen-2'), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('Own Storage Sync repairs song titles that became IDs or timestamps', async () => {
+  const { bucket, env, token } = await setup([r2Song('song-r2', 'R2 Song')]);
+  await seedLedger(bucket, [
+    ownRecord('audio-broken', 'Kadal/Oru Thalai Ragam.mp3', 'song'),
+    ownRecord('audio-ledger-broken', 'audio-ledger-broken.mp3', 'song'),
+  ]);
+  const saved = await readJson(bucket, 'builder-draft.json');
+  saved.draft.items.push(
+    {
+      id: 'own-broken',
+      name: '1712345678901',
+      title: '1712345678901',
+      mediaType: 'song',
+      enabled: true,
+      category: 'Tamil',
+      coverUrl: '',
+      streamUrl: `${OWN_BASE}/api/media/audio-broken`,
+      audioStorageProvider: 'own',
+      audioObjectId: 'audio-broken',
+    },
+    {
+      id: 'own-good-name',
+      name: 'Saamy',
+      mediaType: 'song',
+      enabled: true,
+      category: 'Tamil',
+      coverUrl: '',
+      streamUrl: `${OWN_BASE}/api/media/audio-ledger-broken`,
+      audioStorageProvider: 'own',
+      audioObjectId: 'audio-ledger-broken',
+    },
+  );
+  await bucket.put('builder-draft.json', JSON.stringify(saved));
+  const mock = ownSyncMock();
+  try {
+    await connectOwn(env, token);
+    const sync = await request(env, '/api/admin/own-storage/sync', 'POST', {}, token);
+    assert.equal(sync.response.status, 200);
+    assert.equal(sync.data.repaired, 1);
+
+    const broken = sync.data.draft.items.find(item => item.id === 'own-broken');
+    assert.equal(broken.name, 'Oru Thalai Ragam');
+    assert.equal(broken.title, 'Oru Thalai Ragam');
+    assert.equal(broken.audioObjectId, 'audio-broken');
+    assert.equal(broken.streamUrl, `${OWN_BASE}/api/media/audio-broken`);
+
+    const healthy = sync.data.draft.items.find(item => item.id === 'own-good-name');
+    assert.equal(healthy.name, 'Saamy');
+
+    // The ledger recovers its original filename from the draft, so the next
+    // sync imports a readable title as well. No stored object is renamed.
+    const ledger = await readJson(bucket, 'builder-media-records.json');
+    const recovered = ledger.records.find(record => record.object_id === 'audio-ledger-broken');
+    assert.equal(recovered.filename, 'Saamy.mp3');
+    const untouched = ledger.records.find(record => record.object_id === 'audio-broken');
+    assert.equal(untouched.filename, 'Kadal/Oru Thalai Ragam.mp3');
+
+    // Cloudflare R2 and the published site are untouched, and the repair only
+    // writes this Builder's own documents — never the storage service.
+    const r2 = sync.data.draft.items.find(item => item.id === 'song-r2');
+    assert.equal(r2.streamUrl, '/api/media/audio/song-r2.mp3');
+    assert.equal(await bucket.head('audio/song-r2.mp3') !== null, true);
+    assert.equal((await readJson(bucket, 'content-manifest.json')).data.songs.length, 1);
+    assert.equal(mock.calls.some(call => call.method !== 'GET' &&
+      (call.path.startsWith('/api/files') || call.path.startsWith('/api/media/') || call.path.startsWith('/api/trash'))), false);
   } finally {
     mock.restore();
   }

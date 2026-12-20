@@ -22,6 +22,7 @@ window.Auth = (function () {
         LOGGED_IN: 'tamilAIStream_loggedIn',
         USER: 'tamilAIStream_user',
         GUEST: 'tamilAIStream_guest',
+        GUEST_SESSION_ID: 'tamilAIStream_guest_session_id',
         REMEMBER: 'tamilAIStream_rememberMe',
         REMEMBER_EMAIL: 'tamilAIStream_rememberEmail',
         ADMIN: 'adminSession',
@@ -37,6 +38,25 @@ window.Auth = (function () {
         return 'tls-' + now().toString(36) + '-' +
             Math.random().toString(36).slice(2, 10) + '-' +
             Math.random().toString(36).slice(2, 8);
+    }
+
+    // Generate a unique guest session ID for this visitor/browser tab.
+    // Every new visitor gets a completely fresh ID so guest data never
+    // leaks between different users or sessions.
+    function genGuestSessionId() {
+        return 'guest-' + now().toString(36) + '-' +
+            Math.random().toString(36).slice(2, 12);
+    }
+
+    // Get or create the current guest session ID.
+    // A fresh guest gets a new ID on every page load (unless they already
+    // have one from THIS session).
+    function getGuestSessionId() {
+        var existing = lsGet(K.GUEST_SESSION_ID);
+        if (existing) return existing;
+        var newId = genGuestSessionId();
+        lsSet(K.GUEST_SESSION_ID, newId);
+        return newId;
     }
 
     // ----- Guarded storage helpers (never throw, file:// safe) -----
@@ -102,21 +122,28 @@ window.Auth = (function () {
         // This prevents User A's data from leaking into User B's session.
         // Must happen BEFORE we write the new session to localStorage.
         var prevUser = getStoredUser();
-        if (prevUser && prevUser.email) {
-            // Flush previous user's data to server
-            if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
-                try { await UserDataSync.onLogout(); } catch(e) {}
-            }
-            // Clear in-memory caches
-            if (typeof ListeningHistory !== 'undefined' && ListeningHistory.switchUser) {
-                ListeningHistory.switchUser(null);
-            }
-            if (typeof PlaylistManager !== 'undefined' && PlaylistManager.switchUser) {
-                PlaylistManager.switchUser(null);
-            }
-            if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
-                DataStore.switchHistoryUser(null);
-            }
+        var prevIsGuest = lsGet(K.GUEST) === 'true';
+
+        // Flush previous user's data to server before wiping
+        if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
+            try { await UserDataSync.onLogout(); } catch(e) {}
+        }
+
+        // Clear ALL user-scoped localStorage keys to prevent cross-user leakage
+        _clearAllUserScopedData(prevUser, prevIsGuest);
+
+        // Clear in-memory caches
+        if (typeof ListeningHistory !== 'undefined' && ListeningHistory.switchUser) {
+            ListeningHistory.switchUser(null);
+        }
+        if (typeof PlaylistManager !== 'undefined' && PlaylistManager.switchUser) {
+            PlaylistManager.switchUser(null);
+        }
+        if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
+            DataStore.switchHistoryUser(null);
+        }
+        if (typeof UserDataSync !== 'undefined') {
+            UserDataSync.currentUserId = null;
         }
 
         var token = genToken();
@@ -136,7 +163,15 @@ window.Auth = (function () {
 
         lsSet(K.LOGGED_IN, 'true');
         lsSet(K.USER, JSON.stringify(sessionUser));
-        if (isGuest) { lsSet(K.GUEST, 'true'); } else { lsRemove(K.GUEST); }
+        if (isGuest) {
+            lsSet(K.GUEST, 'true');
+            // Assign a unique guest session ID so this visitor's data
+            // never leaks to another visitor using the same device.
+            lsSet(K.GUEST_SESSION_ID, getGuestSessionId());
+        } else {
+            lsRemove(K.GUEST);
+            lsRemove(K.GUEST_SESSION_ID);
+        }
         if (remember) { lsSet(K.REMEMBER, 'true'); } else { lsRemove(K.REMEMBER); }
 
         storeToken(token, remember);
@@ -149,21 +184,120 @@ window.Auth = (function () {
         }
 
         // ─── Switch listening history to this user ───
+        var targetUserId = isGuest ? null : (userData.uid || userData.email || null);
         if (typeof ListeningHistory !== 'undefined' && ListeningHistory.switchUser) {
-            ListeningHistory.switchUser(userData.uid || userData.email || null);
+            ListeningHistory.switchUser(targetUserId);
         }
         if (typeof PlaylistManager !== 'undefined' && PlaylistManager.switchUser) {
-            PlaylistManager.switchUser(userData.uid || userData.email || null);
+            PlaylistManager.switchUser(targetUserId);
         }
         if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
-            DataStore.switchHistoryUser(userData.uid || userData.email || null);
+            DataStore.switchHistoryUser(targetUserId);
         }
         // ─── Sync user data from server (cross-device) ───
         if (typeof UserDataSync !== 'undefined' && !isGuest) {
             try { await UserDataSync.onLogin(); } catch(e) {}
         }
 
+        // ─── Create server-side session for ownership enforcement ───
+        if (!isGuest && (sessionUser.uid || sessionUser.email)) {
+            try {
+                var sessionUserId = sessionUser.uid || sessionUser.email;
+                var sessResp = await fetch('/api/auth/session', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ userId: sessionUserId })
+                });
+                if (sessResp.ok) {
+                    var sessData = await sessResp.json();
+                    if (sessData.token) {
+                        lsSet('tamilAIStream_session_token', sessData.token);
+                    }
+                }
+            } catch (e) { /* session creation non-fatal */ }
+        }
+
         return sessionUser;
+    }
+
+    // ─── Clear ALL user-scoped localStorage keys ───
+    // Removes every key that could contain another user's personal data.
+    // Called before creating a new session (login, guest, account switch).
+    function _clearAllUserScopedData(prevUser, prevWasGuest) {
+        var keysToRemove = [];
+
+        // Legacy un-scoped player keys (cross-user leakage risk)
+        keysToRemove.push(
+            'tamilAIStream_player_state',
+            'tamilAIStream_player_selection',
+            'tamilAIStream_currentPlaylist',
+            'tamilAIStream_darkMode',
+            'tamilAIStream_language',
+            'tamilAIStream_notifications',
+            'player_engine_state'
+        );
+
+        // DataStore user-scoped keys (previous user's data)
+        if (prevUser) {
+            var prevUid = prevUser.uid || prevUser.email || 'guest';
+            var safeUid = String(prevUid).replace(/[^a-zA-Z0-9._@-]/g, '_');
+            keysToRemove.push(
+                'ytm_history_' + safeUid,
+                'ytm_likedSongs_' + safeUid,
+                'ytm_playlists_' + safeUid,
+                'ytm_queue_' + safeUid,
+                'ytm_settings_' + safeUid,
+                'tamilAIStream_favorites_' + safeUid,
+                'lh_playback_history_' + safeUid
+            );
+        }
+
+        // If previous was guest, clear guest-scoped keys
+        if (prevWasGuest) {
+            keysToRemove.push(
+                'ytm_history_guest',
+                'ytm_likedSongs_guest',
+                'ytm_playlists_guest',
+                'ytm_queue_guest',
+                'ytm_settings_guest',
+                'tamilAIStream_favorites_guest',
+                'lh_playback_history_guest',
+                'tamilAIStream_player_state_guest',
+                'tamilAIStream_player_selection_guest'
+            );
+        }
+
+        // Also remove base (un-scoped) legacy keys that other modules may read
+        keysToRemove.push(
+            'ytm_likedSongs',
+            'tamilAIStream_favorites',
+            'ytm_playlists',
+            'tamilAI_queue',
+            'ytm_settings',
+            'tamilAI_preferences',
+            'tamilAI_artistPrefs',
+            'tamilAI_moviePrefs',
+            'tamilAI_favorites',
+            'ai_theme_light',
+            'tamilAIStream_notifications',
+            'tamilAIStream_darkMode',
+            'tamilAIStream_language',
+            'tamilAIStream_player_state',
+            'tamilAIStream_player_selection',
+            'tamilAIStream_currentPlaylist',
+            'player_engine_state',
+            'lh_playback_history'
+        );
+
+        for (var i = 0; i < keysToRemove.length; i++) {
+            lsRemove(keysToRemove[i]);
+            ssRemove(keysToRemove[i]);
+        }
+
+        // Clear DataStore cache
+        if (typeof DataStore !== 'undefined' && DataStore.invalidateAll) {
+            try { DataStore.invalidateAll(); } catch(e) {}
+        }
     }
 
     // --------------------------------------------------------------------------
@@ -295,7 +429,7 @@ window.Auth = (function () {
         if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
             try { await UserDataSync.onLogout(); } catch(e) {}
         }
-        var keys = [K.LOGGED_IN, K.USER, K.GUEST, K.REMEMBER, K.REMEMBER_EMAIL, K.ADMIN, K.TOKEN];
+        var keys = [K.LOGGED_IN, K.USER, K.GUEST, K.GUEST_SESSION_ID, K.REMEMBER, K.REMEMBER_EMAIL, K.ADMIN, K.TOKEN];
         for (var i = 0; i < keys.length; i++) {
             lsRemove(keys[i]);
             ssRemove(keys[i]);
@@ -443,6 +577,54 @@ window.Auth = (function () {
                 lsRemove('tamilAIStream_player_state');
                 lsRemove('tamilAIStream_player_selection');
             }
+        },
+
+        /** Switch to a fresh guest session. Clears all previous user data. */
+        switchToGuest: async function (remember) {
+            remember = !!remember;
+            // Flush and clear everything first
+            if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
+                try { await UserDataSync.onLogout(); } catch(e) {}
+            }
+            _clearAllUserScopedData(getStoredUser(), lsGet(K.GUEST) === 'true');
+            // Clear in-memory caches
+            if (typeof ListeningHistory !== 'undefined' && ListeningHistory.switchUser) {
+                ListeningHistory.switchUser(null);
+            }
+            if (typeof PlaylistManager !== 'undefined' && PlaylistManager.switchUser) {
+                PlaylistManager.switchUser(null);
+            }
+            if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
+                DataStore.switchHistoryUser(null);
+            }
+            if (typeof UserDataSync !== 'undefined') {
+                UserDataSync.currentUserId = null;
+            }
+            // Create fresh guest session
+            var token = genToken();
+            var nowMs = now();
+            var sessionUser = {
+                name: 'Guest User',
+                email: 'guest@tamilaistream.com',
+                photoURL: '',
+                uid: 'guest_' + nowMs,
+                token: token,
+                loginTime: nowMs,
+                expiry: nowMs + SESSION_DURATION,
+                isGuest: true
+            };
+            lsSet(K.LOGGED_IN, 'true');
+            lsSet(K.USER, JSON.stringify(sessionUser));
+            lsSet(K.GUEST, 'true');
+            lsSet(K.GUEST_SESSION_ID, getGuestSessionId());
+            if (remember) { lsSet(K.REMEMBER, 'true'); } else { lsRemove(K.REMEMBER); }
+            storeToken(token, remember);
+            return sessionUser;
+        },
+
+        /** Get the current guest session ID (for debugging / support). */
+        getGuestSessionId: function () {
+            return lsGet(K.GUEST_SESSION_ID) || null;
         },
     };
 

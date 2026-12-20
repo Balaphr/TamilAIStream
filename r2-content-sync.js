@@ -839,28 +839,53 @@
         const pct = (val, phase, status) => { if (onProgress) onProgress(val, phase, status); };
         try {
             pct(5, 'Preparing', 'Reading existing songs…');
-            // Use RAW unfiltered songs so deleted songs' keys are still recognized
-            // as "existing" and discoverR2Songs never re-imports them.
+            // Use RAW unfiltered songs so we can properly validate file existence
+            // and remove songs with missing audio files during import.
             const rawSongsKey = global.DataStore?.KEYS?.SONGS || 'tamilAIStream_songs';
             const existing = (safeGet(global.DataStore._getRaw?.bind(global.DataStore, rawSongsKey), null) || safeGet(global.DataStore.getSongs?.bind(global.DataStore), [])) || [];
             const deletedIds = safeGet(global.DataStore.getDeletedIds?.bind(global.DataStore), {}) || {};
             // Collect audio keys from trash entries so deleted songs are never re-added
             const trash = safeGet(global.DataStore.getTrash?.bind(global.DataStore), []) || [];
             const deletedKeys = new Set();
+            const trashAudioPublicIds = new Set();
             trash.forEach(t => {
-                if (t && t.audioPublicId) deletedKeys.add(t.audioPublicId);
+                if (t && t.audioPublicId) {
+                    deletedKeys.add(t.audioPublicId);
+                    trashAudioPublicIds.add(t.audioPublicId);
+                }
                 if (t && t.r2Key) deletedKeys.add(t.r2Key);
                 const k = keyFromUrl(t?.audioUrl || t?.src || t?.streamUrl || '');
-                if (k) deletedKeys.add(k);
+                if (k) {
+                    deletedKeys.add(k);
+                    // Also add key with common extensions
+                    ['.mp3', '.wav', '.ogg', '.oga', '.aac', '.m4a', '.flac', '.opus', '.webm'].forEach(ext => {
+                        if (!k.includes(ext)) deletedKeys.add(k + ext);
+                    });
+                }
             });
             const existingByKey = new Set();
-            // Include deleted songs' keys so they are never re-imported
-            deletedKeys.forEach(k => existingByKey.add(k));
+            // Track existing songs - we will validate file existence during import
+            const validR2Keys = new Set();
+            audioObjects.forEach((o) => {
+                if (o && o.key) validR2Keys.add(o.key);
+            });
             existing.forEach((s) => {
                 if (!s) return;
-                if (s.audioPublicId) existingByKey.add(s.audioPublicId);
+                if (s.audioPublicId) {
+                    const key = s.audioPublicId;
+                    existingByKey.add(key);
+                    // Also add the key with common extensions if not present
+                    ['.mp3', '.wav', '.ogg', '.oga', '.aac', '.m4a', '.flac', '.opus', '.webm'].forEach(ext => {
+                        if (!key.includes(ext)) existingByKey.add(key + ext);
+                    });
+                }
                 const k = keyFromUrl(s.audioUrl || s.src || s.streamUrl || '');
-                if (k) existingByKey.add(k);
+                if (k) {
+                    existingByKey.add(k);
+                    ['.mp3', '.wav', '.ogg', '.oga', '.aac', '.m4a', '.flac', '.opus', '.webm'].forEach(ext => {
+                        if (!k.includes(ext)) existingByKey.add(k + ext);
+                    });
+                }
                 if (s.r2Key) existingByKey.add(s.r2Key);
             });
 
@@ -926,10 +951,15 @@
             }
 
             pct(65, 'Importing', 'Building song entries from R2 files…');
+            // Only add songs whose R2 key is in the valid set
             const additions = [];
             audioObjects.forEach((obj, idx) => {
                 const key = obj.key;
                 if (existingByKey.has(key)) return;
+                if (!validR2Keys.has(key)) {
+                    console.warn('[ContentSync] Skipping R2 file ' + key + ' - not in R2 listing');
+                    return;
+                }
                 const url = r2PublicUrl(key);
                 const tsMatch = /^(\d{10,})/.exec(key.split('/').pop() || '');
                 const ts = tsMatch ? parseInt(tsMatch[1], 10) : 0;
@@ -968,9 +998,15 @@
                 }
             });
 
+            // Filter existing songs - remove any that have keys not in the valid R2 set
+            const validExisting = existing.filter((s) => s && validR2Keys.has(s.r2Key || keyFromUrl(s.audioUrl || s.src || s.streamUrl || ''));
+
+            // Filter existing songs - remove any that have keys not in the valid R2 set
+            const validExisting = existing.filter((s) => s && validR2Keys.has(s.r2Key || keyFromUrl(s.audioUrl || s.src || s.streamUrl || ''));
+
             if (additions.length) {
                 pct(92, 'Saving', 'Saving ' + additions.length + ' song(s) to library…');
-                const merged = additions.concat(existing);
+                const merged = additions.concat(validExisting);
                 if (typeof global.DataStore?.setSongs === 'function') {
                     global.DataStore.setSongs(merged);
                 }
@@ -987,6 +1023,14 @@
                 }
 
                 pct(96, 'Syncing', 'Notifying content listeners…');
+                notifyContentChanged();
+            } else if (validExisting.length !== existing.length) {
+                // Some existing songs had invalid R2 keys - update the library
+                if (typeof global.DataStore?.setSongs === 'function') {
+                    global.DataStore.setSongs(validExisting);
+                }
+                writeLocalStorage('tamilAIStream_songs', validExisting);
+                // Notify that content changed (even if no new additions)
                 notifyContentChanged();
             }
 
