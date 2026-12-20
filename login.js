@@ -488,7 +488,10 @@ DOM.loginForm?.addEventListener('submit', async function(e) {
         // siteAdmin never opens the admin panel: that still needs the signed
         // adminSession token verified by Auth.isAdmin().
         if (String(user.role || '').trim().toLowerCase() === 'admin' || user.isAdmin === true) userData.siteAdmin = true;
-        Auth.createSession(userData, rememberMe, false);
+        // Proof lets the server verify this account before issuing the
+        // token that guards /api/user/* — without it the session would be
+        // forgeable for any other user id.
+        await Auth.createSession(userData, rememberMe, false, { email, password });
         
         // Admin users must use admin-login.html for 2FA verification
         // No longer auto-creating admin sessions from regular login
@@ -598,7 +601,7 @@ DOM.registerForm?.addEventListener('submit', async function(e) {
         }
         
         const userData = { name: newUser.name, email: newUser.email, photoURL: '', uid: newUser.uid };
-        Auth.createSession(userData, rememberMe, false);
+        await Auth.createSession(userData, rememberMe, false, { email, password });
         
         DOM.registerBtn.classList.remove('loading');
         DOM.registerBtn.disabled = false;
@@ -665,7 +668,11 @@ async function signInWithGoogle() {
                 emailVerified: user.emailVerified
             };
             
-            Auth.createSession(userData, true, false);
+            // The ID token is the only thing the server can verify for a
+            // Google account — it proves this browser owns `user.uid`.
+            let idToken = null;
+            try { idToken = await user.getIdToken(); } catch (e) { idToken = null; }
+            await Auth.createSession(userData, true, false, idToken ? { idToken } : null);
             
             const googleName = String(user.displayName || userData.name || '').trim() || String(user.email || userData.email || '').split('@')[0] || 'there';
             showToast(`Welcome, ${googleName}! Signed in with Google.`, 'success');
@@ -715,7 +722,7 @@ DOM.guestLogin?.addEventListener('click', async function() {
         const rememberMe = DOM.rememberMe ? DOM.rememberMe.checked : false;
         await applyPersistence(rememberMe);
         
-        Auth.createSession({
+        await Auth.createSession({
             name: 'Guest User',
             email: 'guest@tamilaistream.com',
             photoURL: '',

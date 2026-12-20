@@ -201,13 +201,13 @@ verifyBtn?.addEventListener('click', async () => {
 
         // Also create main website session
         if (typeof Auth !== 'undefined' && Auth.createSession) {
-            Auth.createSession({
+            await Auth.createSession({
                 name: 'Admin',
                 email: _pendingEmail,
                 uid: 'admin-verified',
                 photoURL: '',
                 role: 'admin'
-            }, true, false);
+            }, true, false, { adminToken: token });
         }
 
         const adminDisplayName = String(sessionData.displayName || username || 'Admin').trim() || String(sessionData.email || username || 'Admin').split('@')[0] || 'Admin';

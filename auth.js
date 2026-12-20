@@ -49,14 +49,29 @@ window.Auth = (function () {
     }
 
     // Get or create the current guest session ID.
-    // A fresh guest gets a new ID on every page load (unless they already
-    // have one from THIS session).
+    // The id lives in sessionStorage (tab / WebView scoped) and is never
+    // shared through localStorage: two people opening the site — in two
+    // tabs, two browsers or two devices — must never see each other's
+    // guest playback state, likes or history.
     function getGuestSessionId() {
-        var existing = lsGet(K.GUEST_SESSION_ID);
+        var existing = ssGet(K.GUEST_SESSION_ID);
         if (existing) return existing;
         var newId = genGuestSessionId();
-        lsSet(K.GUEST_SESSION_ID, newId);
+        ssSet(K.GUEST_SESSION_ID, newId);
+        // A brand new visitor starts from zero: drop every un-scoped key and
+        // every guest scope left behind by somebody else in this browser.
+        try { lsRemove(K.GUEST_SESSION_ID); } catch (e) { /* ignore */ }
+        _dropUnownedLegacyKeys();
         return newId;
+    }
+
+    // Remove un-scoped personal keys when nobody owns them (fresh visitor).
+    function _dropUnownedLegacyKeys() {
+        if (typeof UserDataSync === 'undefined' || !UserDataSync.LEGACY_BASE_KEYS) return;
+        if (lsGet(K.LOGGED_IN) === 'true' && lsGet(K.USER)) return;
+        for (var i = 0; i < UserDataSync.LEGACY_BASE_KEYS.length; i++) {
+            lsRemove(UserDataSync.LEGACY_BASE_KEYS[i]);
+        }
     }
 
     // ----- Guarded storage helpers (never throw, file:// safe) -----
@@ -114,7 +129,7 @@ window.Auth = (function () {
     // --------------------------------------------------------------------------
     // Session creation
     // --------------------------------------------------------------------------
-    async function createSession(userData, remember, isGuest) {
+    async function createSession(userData, remember, isGuest, proof) {
         remember = !!remember;
         isGuest = !!isGuest;
 
@@ -124,13 +139,23 @@ window.Auth = (function () {
         var prevUser = getStoredUser();
         var prevIsGuest = lsGet(K.GUEST) === 'true';
 
+        // Adopt anything an older build left un-scoped into the scope that
+        // owns it, BEFORE the session (and therefore the owner) changes.
+        if (typeof UserDataSync !== 'undefined' && UserDataSync.migrateLegacyKeys) {
+            try { UserDataSync.migrateLegacyKeys(); } catch (e) { /* ignore */ }
+        }
+
         // Flush previous user's data to server before wiping
+        var flushed = false;
         if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
-            try { await UserDataSync.onLogout(); } catch(e) {}
+            try {
+                var logoutResult = await UserDataSync.onLogout();
+                flushed = !!(logoutResult && logoutResult.flushed);
+            } catch (e) { /* ignore */ }
         }
 
         // Clear ALL user-scoped localStorage keys to prevent cross-user leakage
-        _clearAllUserScopedData(prevUser, prevIsGuest);
+        _clearAllUserScopedData(prevUser, prevIsGuest, flushed);
 
         // Clear in-memory caches
         if (typeof ListeningHistory !== 'undefined' && ListeningHistory.switchUser) {
@@ -142,8 +167,8 @@ window.Auth = (function () {
         if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
             DataStore.switchHistoryUser(null);
         }
-        if (typeof UserDataSync !== 'undefined') {
-            UserDataSync.currentUserId = null;
+        if (typeof UserDataSync !== 'undefined' && UserDataSync.reset) {
+            UserDataSync.reset();
         }
 
         var token = genToken();
@@ -160,17 +185,30 @@ window.Auth = (function () {
         sessionUser.loginTime = nowMs;
         sessionUser.expiry = nowMs + duration;
         sessionUser.isGuest = isGuest;
+        if (isGuest) {
+            // One tab-scoped id for the whole guest session so localStorage,
+            // sessionStorage and every scoped key agree on who owns the data.
+            sessionUser.uid = 'guest_' + getGuestSessionId();
+        }
 
         lsSet(K.LOGGED_IN, 'true');
         lsSet(K.USER, JSON.stringify(sessionUser));
         if (isGuest) {
             lsSet(K.GUEST, 'true');
+            // A guest session is device-local: it never receives a server
+            // session token, so guest data can never reach /api/user/*.
+            lsRemove('tamilAIStream_session_token');
             // Assign a unique guest session ID so this visitor's data
-            // never leaks to another visitor using the same device.
-            lsSet(K.GUEST_SESSION_ID, getGuestSessionId());
+            // never leaks to another visitor using the same device. The id
+            // lives in sessionStorage only — a localStorage copy would be
+            // shared with every other tab and visitor on this browser.
+            getGuestSessionId();
         } else {
             lsRemove(K.GUEST);
+            ssRemove(K.GUEST_SESSION_ID);
             lsRemove(K.GUEST_SESSION_ID);
+            // Any token from a previous account must not survive the switch.
+            lsRemove('tamilAIStream_session_token');
         }
         if (remember) { lsSet(K.REMEMBER, 'true'); } else { lsRemove(K.REMEMBER); }
 
@@ -194,27 +232,42 @@ window.Auth = (function () {
         if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
             DataStore.switchHistoryUser(targetUserId);
         }
-        // ─── Sync user data from server (cross-device) ───
-        if (typeof UserDataSync !== 'undefined' && !isGuest) {
-            try { await UserDataSync.onLogin(); } catch(e) {}
-        }
 
         // ─── Create server-side session for ownership enforcement ───
+        // The server only issues a token after the caller proves it owns the
+        // account (Google ID token, password, or an admin session). Guests
+        // never get one, which keeps guest data on the device.
         if (!isGuest && (sessionUser.uid || sessionUser.email)) {
             try {
                 var sessionUserId = sessionUser.uid || sessionUser.email;
+                var mintPayload = { userId: sessionUserId };
+                if (proof) {
+                    if (proof.idToken) mintPayload.idToken = proof.idToken;
+                    if (proof.email) mintPayload.email = proof.email;
+                    if (proof.password) mintPayload.password = proof.password;
+                    if (proof.adminToken) mintPayload.adminToken = proof.adminToken;
+                }
                 var sessResp = await fetch('/api/auth/session', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ userId: sessionUserId })
+                    body: JSON.stringify(mintPayload)
                 });
                 if (sessResp.ok) {
                     var sessData = await sessResp.json();
                     if (sessData.token) {
                         lsSet('tamilAIStream_session_token', sessData.token);
+                    } else {
+                        lsRemove('tamilAIStream_session_token');
                     }
+                } else {
+                    lsRemove('tamilAIStream_session_token');
                 }
             } catch (e) { /* session creation non-fatal */ }
+        }
+
+        // ─── Load this user's scoped data (server sync is account-only) ───
+        if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogin) {
+            try { await UserDataSync.onLogin(); } catch (e) { /* ignore */ }
         }
 
         return sessionUser;
@@ -223,7 +276,7 @@ window.Auth = (function () {
     // ─── Clear ALL user-scoped localStorage keys ───
     // Removes every key that could contain another user's personal data.
     // Called before creating a new session (login, guest, account switch).
-    function _clearAllUserScopedData(prevUser, prevWasGuest) {
+    function _clearAllUserScopedData(prevUser, prevWasGuest, canDeletePrevScoped) {
         var keysToRemove = [];
 
         // Legacy un-scoped player keys (cross-user leakage risk)
@@ -237,57 +290,37 @@ window.Auth = (function () {
             'player_engine_state'
         );
 
-        // DataStore user-scoped keys (previous user's data)
-        if (prevUser) {
-            var prevUid = prevUser.uid || prevUser.email || 'guest';
-            var safeUid = String(prevUid).replace(/[^a-zA-Z0-9._@-]/g, '_');
-            keysToRemove.push(
-                'ytm_history_' + safeUid,
-                'ytm_likedSongs_' + safeUid,
-                'ytm_playlists_' + safeUid,
-                'ytm_queue_' + safeUid,
-                'ytm_settings_' + safeUid,
-                'tamilAIStream_favorites_' + safeUid,
-                'lh_playback_history_' + safeUid
-            );
+        // The previous account's scoped keys — only safe to drop once the
+        // server holds a copy of them.
+        if (prevUser && canDeletePrevScoped && typeof UserDataSync !== 'undefined' && UserDataSync.clearScopedDataForUser) {
+            try {
+                UserDataSync.clearScopedDataForUser(prevUser.uid || prevUser.email);
+            } catch (e) { /* ignore */ }
         }
 
-        // If previous was guest, clear guest-scoped keys
-        if (prevWasGuest) {
-            keysToRemove.push(
-                'ytm_history_guest',
-                'ytm_likedSongs_guest',
-                'ytm_playlists_guest',
-                'ytm_queue_guest',
-                'ytm_settings_guest',
-                'tamilAIStream_favorites_guest',
-                'lh_playback_history_guest',
-                'tamilAIStream_player_state_guest',
-                'tamilAIStream_player_selection_guest'
-            );
+        // A brand new visitor / guest must start from zero.
+        if (prevWasGuest || !prevUser) {
+            if (typeof UserDataSync !== 'undefined' && UserDataSync.clearGuestScopedData) {
+                try { UserDataSync.clearGuestScopedData(); } catch (e) { /* ignore */ }
+            }
         }
 
         // Also remove base (un-scoped) legacy keys that other modules may read
-        keysToRemove.push(
-            'ytm_likedSongs',
-            'tamilAIStream_favorites',
-            'ytm_playlists',
-            'tamilAI_queue',
-            'ytm_settings',
-            'tamilAI_preferences',
-            'tamilAI_artistPrefs',
-            'tamilAI_moviePrefs',
-            'tamilAI_favorites',
-            'ai_theme_light',
-            'tamilAIStream_notifications',
-            'tamilAIStream_darkMode',
-            'tamilAIStream_language',
-            'tamilAIStream_player_state',
-            'tamilAIStream_player_selection',
-            'tamilAIStream_currentPlaylist',
-            'player_engine_state',
-            'lh_playback_history'
-        );
+        var baseKeys = (typeof UserDataSync !== 'undefined' && UserDataSync.LEGACY_BASE_KEYS)
+            ? UserDataSync.LEGACY_BASE_KEYS.slice()
+            : [
+                'ytm_history', 'ytm_likedSongs', 'tamilAIStream_favorites', 'ytm_playlists',
+                'ytm_queue', 'tamilAI_queue', 'ytm_settings', 'tamilAI_preferences',
+                'tamilAI_artistPrefs', 'tamilAI_moviePrefs', 'tamilAI_favorites',
+                'ai_theme_light', 'tamilAIStream_notifications', 'tamilAIStream_darkMode',
+                'tamilAIStream_language', 'tamilAIStream_player_state',
+                'tamilAIStream_player_selection', 'tamilAIStream_currentPlaylist',
+                'player_engine_state', 'lh_playback_history', 'tamilAIStream_recent'
+            ];
+        for (var b = 0; b < baseKeys.length; b++) {
+            keysToRemove.push(baseKeys[b]);
+        }
+
 
         for (var i = 0; i < keysToRemove.length; i++) {
             lsRemove(keysToRemove[i]);
@@ -422,14 +455,34 @@ window.Auth = (function () {
     }
 
     /** Remove every auth key from localStorage, sessionStorage and cookies. */
+    var _clearing = false;
     async function clearAll() {
+        // isAuthenticated() calls clearAll() whenever a session looks stale;
+        // guard against re-entering through UserDataSync -> Auth.currentUser().
+        if (_clearing) return;
+        _clearing = true;
+        try {
+            await _clearAllSession();
+        } finally {
+            _clearing = false;
+        }
+    }
+
+    async function _clearAllSession() {
         // ─── Save user data to server before clearing ───
         // Must complete BEFORE we wipe the session, otherwise UserDataSync
         // won't know which user to flush data for.
+        var prevUser = getStoredUser();
+        var prevIsGuest = lsGet(K.GUEST) === 'true';
+        var flushed = false;
         if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
-            try { await UserDataSync.onLogout(); } catch(e) {}
+            try {
+                var logoutResult = await UserDataSync.onLogout();
+                flushed = !!(logoutResult && logoutResult.flushed);
+            } catch (e) { /* ignore */ }
         }
-        var keys = [K.LOGGED_IN, K.USER, K.GUEST, K.GUEST_SESSION_ID, K.REMEMBER, K.REMEMBER_EMAIL, K.ADMIN, K.TOKEN];
+        _clearAllUserScopedData(prevUser, prevIsGuest, flushed);
+        var keys = [K.LOGGED_IN, K.USER, K.GUEST, K.GUEST_SESSION_ID, K.REMEMBER, K.REMEMBER_EMAIL, K.ADMIN, K.TOKEN, 'tamilAIStream_session_token'];
         for (var i = 0; i < keys.length; i++) {
             lsRemove(keys[i]);
             ssRemove(keys[i]);
@@ -581,53 +634,23 @@ window.Auth = (function () {
 
         /** Switch to a fresh guest session. Clears all previous user data. */
         switchToGuest: async function (remember) {
-            remember = !!remember;
-            // Flush and clear everything first
-            if (typeof UserDataSync !== 'undefined' && UserDataSync.onLogout) {
-                try { await UserDataSync.onLogout(); } catch(e) {}
-            }
-            _clearAllUserScopedData(getStoredUser(), lsGet(K.GUEST) === 'true');
-            // Clear in-memory caches
-            if (typeof ListeningHistory !== 'undefined' && ListeningHistory.switchUser) {
-                ListeningHistory.switchUser(null);
-            }
-            if (typeof PlaylistManager !== 'undefined' && PlaylistManager.switchUser) {
-                PlaylistManager.switchUser(null);
-            }
-            if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
-                DataStore.switchHistoryUser(null);
-            }
-            if (typeof UserDataSync !== 'undefined') {
-                UserDataSync.currentUserId = null;
-            }
-            // Create fresh guest session
-            var token = genToken();
-            var nowMs = now();
-            var sessionUser = {
+            // Reuses createSession so a guest switch gets exactly the same
+            // isolation guarantees as signing in from the login page.
+            return createSession({
                 name: 'Guest User',
                 email: 'guest@tamilaistream.com',
                 photoURL: '',
-                uid: 'guest_' + nowMs,
-                token: token,
-                loginTime: nowMs,
-                expiry: nowMs + SESSION_DURATION,
-                isGuest: true
-            };
-            lsSet(K.LOGGED_IN, 'true');
-            lsSet(K.USER, JSON.stringify(sessionUser));
-            lsSet(K.GUEST, 'true');
-            lsSet(K.GUEST_SESSION_ID, getGuestSessionId());
-            if (remember) { lsSet(K.REMEMBER, 'true'); } else { lsRemove(K.REMEMBER); }
-            storeToken(token, remember);
-            return sessionUser;
+                uid: 'guest_' + now()
+            }, remember, true);
         },
 
-        /** Get the current guest session ID (for debugging / support). */
+        /** Get (and create on first use) the tab-scoped guest session ID. */
         getGuestSessionId: function () {
-            return lsGet(K.GUEST_SESSION_ID) || null;
+            return getGuestSessionId();
         },
     };
-
-    // Auto-clean stale player state on script load (runs once)
-    try { Auth.cleanStalePlayerState(); } catch (e) {}
 })();
+
+// Auto-clean stale player state on script load (runs once). Must run after
+// window.Auth exists — referencing `Auth` inside the IIFE would throw.
+try { window.Auth.cleanStalePlayerState(); } catch (e) { /* ignore */ }

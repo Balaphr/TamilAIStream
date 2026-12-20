@@ -275,20 +275,21 @@ async function extractAuthenticatedUser(request, env) {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7);
   }
-
-  if (token) {
-    const session = await validateUserSession(token, env);
-    if (session) {
-      if (session.userId === declaredUserId) {
-        return { userId: declaredUserId, authenticated: true };
-      }
-      return { userId: null, authenticated: false };
-    }
-    return { userId: null, authenticated: false };
+  if (!token) {
+    const cookieMatch = (request.headers.get('Cookie') || '').match(/(?:^|;\s*)tamilAIStream_session_token=([^;]+)/);
+    if (cookieMatch) token = decodeURIComponent(cookieMatch[1]);
   }
 
-  // No session token — fall back to X-User-Id only
-  return { userId: declaredUserId, authenticated: false };
+  // A session token is mandatory: X-User-Id on its own is client-controlled
+  // and must never grant access to another account's stored data.
+  if (!token) return { userId: null, authenticated: false };
+
+  const session = await validateUserSession(token, env);
+  if (!session) return { userId: null, authenticated: false };
+  if (session.userId !== declaredUserId) {
+    return { userId: null, authenticated: false, reason: 'user_mismatch' };
+  }
+  return { userId: declaredUserId, authenticated: true };
 }
 
 async function validateUserSession(token, env) {
@@ -325,25 +326,301 @@ async function createUserSession(userId, env, durationMs) {
   return token;
 }
 
+// ─── Identity verification for session minting ─────────────────────────
+// A user-sessions token is only issued once the caller proves it owns the
+// account. Accepting a bare { userId } would let anyone mint a token for
+// any other user and read their private data.
+
+const FIREBASE_PROJECT_ID = 'tamilaistream';
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const AUTH_ACCOUNT_PREFIX = 'auth-accounts/';
+const AUTH_ACCOUNT_ITERATIONS = 100000;
+const AUTH_BINDING_PREFIX = 'auth-bindings/';
+let _firebaseJwksCache = null;
+let _firebaseJwksFetchedAt = 0;
+
+function b64UrlToBytes(input) {
+  const b64 = String(input).replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function b64UrlToJson(input) {
+  return JSON.parse(new TextDecoder().decode(b64UrlToBytes(input)));
+}
+
+function bytesToHexString(bytes) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function randomHex(byteLength) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return bytesToHexString(bytes);
+}
+
+async function authSha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return bytesToHexString(new Uint8Array(digest));
+}
+
+function hexToBytes(hex) {
+  const clean = String(hex || '');
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(clean.substr(i * 2, 2), 16);
+  }
+  return bytes;
+}
+
+async function getFirebaseJwks() {
+  const nowMs = Date.now();
+  if (_firebaseJwksCache && nowMs - _firebaseJwksFetchedAt < 60 * 60 * 1000) {
+    return _firebaseJwksCache;
+  }
+  const resp = await fetch(FIREBASE_JWKS_URL, { headers: { accept: 'application/json' } });
+  if (!resp.ok) throw new Error('JWKS unavailable');
+  const jwks = await resp.json();
+  _firebaseJwksCache = jwks;
+  _firebaseJwksFetchedAt = nowMs;
+  return jwks;
+}
+
+/**
+ * Verify a Firebase (Google sign-in) ID token with RS256 against Google's
+ * JWKS. Returns { userId, email } or null.
+ */
+async function verifyFirebaseIdToken(idToken) {
+  const parts = String(idToken).split('.');
+  if (parts.length !== 3) return null;
+  let header;
+  let payload;
+  try {
+    header = b64UrlToJson(parts[0]);
+    payload = b64UrlToJson(parts[1]);
+  } catch (e) {
+    return null;
+  }
+  if (!header || header.alg !== 'RS256' || !header.kid) return null;
+  if (!payload || typeof payload.sub !== 'string' || !payload.sub) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+  if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) return null;
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+
+  let jwks;
+  try {
+    jwks = await getFirebaseJwks();
+  } catch (e) {
+    return null;
+  }
+  const keys = (jwks && jwks.keys) || [];
+  const jwk = keys.find((k) => k && k.kid === header.kid && k.alg === 'RS256');
+  if (!jwk) return null;
+
+  let publicKey;
+  try {
+    publicKey = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify'],
+    );
+  } catch (e) {
+    return null;
+  }
+
+  const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  let valid = false;
+  try {
+    valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', publicKey, b64UrlToBytes(parts[2]), signedData);
+  } catch (e) {
+    valid = false;
+  }
+  if (!valid) return null;
+  return {
+    userId: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email.toLowerCase() : '',
+  };
+}
+
+async function derivePasswordHash(password, saltHex, iterations) {
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: hexToBytes(saltHex), iterations, hash: 'SHA-256' },
+    material,
+    256,
+  );
+  return bytesToHexString(new Uint8Array(bits));
+}
+
+function authAccountKey(email) {
+  return AUTH_ACCOUNT_PREFIX + email + '.json';
+}
+
+/**
+ * Verify (or one-time provision) a server-side email/password account.
+ * Existing accounts are stored only in the browser, so the first sign-in
+ * after this change creates the server record from the password the user
+ * already proved they know. Returns { userId, email } or null.
+ */
+async function verifyAccountPassword(email, password, env, request) {
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) return null;
+  if (typeof password !== 'string' || password.length < 8 || password.length > 200) return null;
+
+  const key = authAccountKey(normalizedEmail);
+  let record = null;
+  try {
+    const obj = env.MEDIA_BUCKET ? await env.MEDIA_BUCKET.get(key) : null;
+    if (obj) record = JSON.parse(await obj.text());
+  } catch (e) {
+    record = null;
+  }
+
+  if (!record || !record.salt || !record.hash) {
+    const salt = randomHex(16);
+    const hash = await derivePasswordHash(password, salt, AUTH_ACCOUNT_ITERATIONS);
+    if (env.MEDIA_BUCKET) {
+      await env.MEDIA_BUCKET.put(key, JSON.stringify({
+        email: normalizedEmail,
+        salt,
+        hash,
+        iterations: AUTH_ACCOUNT_ITERATIONS,
+        createdAt: Date.now(),
+      }), { httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' } });
+    }
+    await auditLog(env, 'auth_account_provisioned', { email: normalizedEmail }, ip);
+    return { userId: normalizedEmail, email: normalizedEmail };
+  }
+
+  const candidate = await derivePasswordHash(password, record.salt, record.iterations || AUTH_ACCOUNT_ITERATIONS);
+  if (!timingSafeEqual(candidate, record.hash)) {
+    await recordFailedAttempt(env, 'user-session-' + normalizedEmail);
+    await auditLog(env, 'auth_session_denied', { email: normalizedEmail, reason: 'bad_password' }, ip);
+    return null;
+  }
+  await clearFailedAttempts(env, 'user-session-' + normalizedEmail);
+  return { userId: normalizedEmail, email: normalizedEmail };
+}
+
+function authBindingKey(declaredUserId) {
+  return AUTH_BINDING_PREFIX + declaredUserId + '.json';
+}
+
+/**
+ * Binds a client-chosen user id (Firebase UID / local uid) to the verified
+ * identity that first claimed it, so a second account can never be minted
+ * for someone else's id.
+ */
+async function checkAuthBinding(declaredUserId, verifiedKey, env) {
+  if (!env.MEDIA_BUCKET) return true;
+  try {
+    const obj = await env.MEDIA_BUCKET.get(authBindingKey(declaredUserId));
+    if (!obj) return true;
+    const data = JSON.parse(await obj.text());
+    if (!data || !data.verifiedKey) return true;
+    return data.verifiedKey === verifiedKey;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function writeAuthBinding(declaredUserId, verifiedKey, env) {
+  if (!env.MEDIA_BUCKET) return;
+  try {
+    const obj = await env.MEDIA_BUCKET.get(authBindingKey(declaredUserId));
+    if (obj) return;
+    await env.MEDIA_BUCKET.put(authBindingKey(declaredUserId), JSON.stringify({
+      verifiedKey,
+      boundAt: Date.now(),
+    }), { httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' } });
+  } catch (e) { /* best effort */ }
+}
+
 /**
  * Create a new user session (called after login).
- * Body: { userId }
+ * Body: { userId, idToken? , email?, password?, adminToken? }
  * Returns: { token, userId, expiry }
  */
 async function handleCreateSession(request, env) {
   try {
     if (!env.MEDIA_BUCKET) return json({ error: 'Storage not configured' }, 500);
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
     const userId = body && body.userId;
     if (!userId || typeof userId !== 'string') {
       return json({ error: 'userId required' }, 400);
     }
-    // Validate format
-    if (!/^[a-zA-Z0-9._@\\-]+$/.test(userId)) {
+    if (!/^[a-zA-Z0-9._@\-]+$/.test(userId)) {
       return json({ error: 'Invalid userId' }, 400);
     }
+
+    const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
+    let identity = null;
+    let verifiedKey = null;
+
+    if (body.idToken) {
+      identity = await verifyFirebaseIdToken(body.idToken);
+      if (!identity) {
+        await auditLog(env, 'auth_session_denied', { userId, reason: 'bad_id_token' }, ip);
+        return json({ error: 'Google sign-in could not be verified' }, 401);
+      }
+      verifiedKey = 'sub:' + identity.userId;
+    } else if (body.email && body.password) {
+      const rate = await checkRateLimit(env, 'user-session-mint-' + ip);
+      if (rate.blocked) return json({ error: 'Too many attempts. Try again shortly.' }, 429);
+      identity = await verifyAccountPassword(body.email, body.password, env, request);
+      if (!identity) {
+        await recordFailedAttempt(env, 'user-session-mint-' + ip);
+        return json({ error: 'Invalid email or password' }, 401);
+      }
+      verifiedKey = 'mail:' + identity.email;
+    } else {
+      // Admins (HMAC session token in the body or the admin cookie) may mint
+      // a session for the id their studio already uses.
+      let adminOk = false;
+      if (body.adminToken) {
+        adminOk = !!(await validateAdminToken(body.adminToken, env));
+      }
+      if (!adminOk) {
+        const adminAuth = await requireAdminAuth(request, env);
+        adminOk = adminAuth.authorized;
+      }
+      if (!adminOk) {
+        await auditLog(env, 'auth_session_denied', { userId, reason: 'no_identity' }, ip);
+        return json({ error: 'Sign-in verification required' }, 401);
+      }
+      identity = { userId, email: userId };
+      verifiedKey = 'admin:' + userId;
+    }
+
+    // The declared id must be the verified account itself (email addresses)
+    // or an id already bound to this identity.
+    const declaredIsEmail = userId.indexOf('@') !== -1;
+    if (declaredIsEmail) {
+      if (!identity.email || identity.email.toLowerCase() !== userId.toLowerCase()) {
+        await auditLog(env, 'auth_session_mismatch', { userId, reason: 'email_mismatch' }, ip);
+        return json({ error: 'Session identity does not match the signed-in account' }, 403);
+      }
+    } else if (verifiedKey.indexOf('admin:') !== 0) {
+      const allowed = await checkAuthBinding(userId, verifiedKey, env);
+      if (!allowed) {
+        await auditLog(env, 'auth_session_mismatch', { userId, reason: 'binding_conflict' }, ip);
+        return json({ error: 'Session identity does not match the signed-in account' }, 403);
+      }
+      await writeAuthBinding(userId, verifiedKey, env);
+    }
+
     const token = await createUserSession(userId, env);
     if (!token) return json({ error: 'Failed to create session' }, 500);
+    await clearFailedAttempts(env, 'user-session-mint-' + ip);
+    await auditLog(env, 'auth_session_created', { userId }, ip);
     return json({
       success: true,
       token: token,
@@ -371,14 +648,20 @@ async function handleUserDataSave(request, env) {
     if (!body || typeof body.data !== 'object') return json({ error: 'Invalid payload' }, 400);
 
     const key = 'user-data/' + auth.userId + '.json';
-    // Merge with existing data to allow partial updates
+    // Merge with existing data to allow partial updates. Null / undefined
+    // fields mean "not present locally" and must never erase stored values.
     let existing = {};
     try {
       const obj = await env.MEDIA_BUCKET.get(key);
       if (obj) existing = JSON.parse(await obj.text());
     } catch (e) { /* fresh user */ }
 
-    const merged = { ...existing, ...body.data, _updatedAt: Date.now(), _userId: auth.userId };
+    const incoming = {};
+    for (const [field, value] of Object.entries(body.data)) {
+      if (value !== null && value !== undefined) incoming[field] = value;
+    }
+
+    const merged = { ...existing, ...incoming, _updatedAt: Date.now(), _userId: auth.userId };
     await env.MEDIA_BUCKET.put(key, JSON.stringify(merged), {
       httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
     });
@@ -518,8 +801,9 @@ async function readCheckout(env, orderId) {
 async function saveCheckout(env, order) { await env.MEDIA_BUCKET.put(checkoutKey(order.id), JSON.stringify(order, null, 2), { httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' } }); }
 
 async function handleCheckoutCreate(request, env) {
-  const userId = extractUserId(request);
-  if (!userId) return json({ error: 'Authentication required' }, 401);
+  const auth = await extractAuthenticatedUser(request, env);
+  if (!auth.userId) return json({ error: 'Authentication required' }, 401);
+  const userId = auth.userId;
   const body = await request.json().catch(() => ({}));
   const planId = String((body && body.planId) || '');
   const plan = { id: planId, title: 'Pro', price: 499, currency: 'INR', key: 'plan499' };
@@ -549,11 +833,25 @@ async function handleCheckoutCreate(request, env) {
   return json({ order: { id: order.id, planId: order.planId, amount: order.amount, currency: order.currency, status: order.status }, qrSvg, upi: { id: order.upiId, name: order.upiName, amount: order.amount, deepLink, provider } });
 }
 
-async function handleCheckoutContact(request, env, orderId) {
-  const userId = extractUserId(request);
-  if (!userId) return json({ error: 'Authentication required' }, 401);
+/**
+ * Loads a checkout order and proves the caller owns it. Another account
+ * receives the same 404 as a missing order so order ids stay unguessable.
+ */
+async function loadOwnedCheckoutOrder(request, env, orderId) {
+  const auth = await extractAuthenticatedUser(request, env);
+  if (!auth.userId) return { response: json({ error: 'Authentication required' }, 401) };
   const order = await readCheckout(env, orderId);
-  if (!order) return json({ error: 'Order not found' }, 404);
+  if (!order || order.userId !== auth.userId) {
+    return { response: json({ error: 'Order not found' }, 404) };
+  }
+  return { auth, order };
+}
+
+async function handleCheckoutContact(request, env, orderId) {
+  const owned = await loadOwnedCheckoutOrder(request, env, orderId);
+  if (owned.response) return owned.response;
+  const order = owned.order;
+  const userId = owned.auth.userId;
   const body = await request.json().catch(() => ({}));
   order.contact = { fullName: String((body && body.fullName) || ''), email: String((body && body.email) || userId), phone: String((body && body.phone) || ''), address1: String((body && body.address1) || ''), address2: String((body && body.address2) || ''), city: String((body && body.city) || ''), state: String((body && body.state) || ''), pincode: String((body && body.pincode) || ''), country: String((body && body.country) || '') };
   order.status = 'awaiting_payment';
@@ -562,10 +860,9 @@ async function handleCheckoutContact(request, env, orderId) {
 }
 
 async function handleCheckoutMethod(request, env, orderId) {
-  const userId = extractUserId(request);
-  if (!userId) return json({ error: 'Authentication required' }, 401);
-  const order = await readCheckout(env, orderId);
-  if (!order) return json({ error: 'Order not found' }, 404);
+  const owned = await loadOwnedCheckoutOrder(request, env, orderId);
+  if (owned.response) return owned.response;
+  const order = owned.order;
   const body = await request.json().catch(() => ({}));
   const method = String((body && body.method) || 'upi');
   order.method = method;
@@ -577,10 +874,10 @@ async function handleCheckoutMethod(request, env, orderId) {
 }
 
 async function handleCheckoutVerify(request, env, orderId) {
-  const userId = extractUserId(request);
-  if (!userId) return json({ error: 'Authentication required' }, 401);
-  const order = await readCheckout(env, orderId);
-  if (!order) return json({ error: 'Order not found' }, 404);
+  const owned = await loadOwnedCheckoutOrder(request, env, orderId);
+  if (owned.response) return owned.response;
+  const order = owned.order;
+  const userId = owned.auth.userId;
   const body = await request.json().catch(() => ({}));
   const otp = String((body && body.otp) || '');
   if (otp !== '000000') return json({ error: 'That verification code is not valid.' }, 400);
@@ -595,10 +892,9 @@ async function handleCheckoutVerify(request, env, orderId) {
 }
 
 async function handleCheckoutResend(request, env, orderId) {
-  const userId = extractUserId(request);
-  if (!userId) return json({ error: 'Authentication required' }, 401);
-  const order = await readCheckout(env, orderId);
-  if (!order) return json({ error: 'Order not found' }, 404);
+  const owned = await loadOwnedCheckoutOrder(request, env, orderId);
+  if (owned.response) return owned.response;
+  const order = owned.order;
   order.status = 'awaiting_otp';
   order.otpExpiresAt = Date.now() + 10 * 60 * 1000;
   await saveCheckout(env, order);

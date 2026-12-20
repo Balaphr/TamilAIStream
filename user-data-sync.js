@@ -3,19 +3,25 @@
 /* ============================================
    user-data-sync.js — Server-side user data sync
    ─────────────────────────────────────────────
-   Every logged-in user's personal data is synced
-   to the Cloudflare R2 server. Guest users get a
-   completely fresh state with no data leakage.
+   Every account's personal data lives under a
+   user-scoped localStorage key and is mirrored to
+   the Cloudflare Worker under a verified session
+   token. Guests (and anonymous visitors) never
+   talk to the server and get a fresh, isolated
+   scope per browser tab / app session.
    ============================================ */
 
 window.UserDataSync = (function () {
     const SYNC_DEBOUNCE_MS = 2000;
     const API_BASE = '';
     const SESSION_TOKEN_KEY = 'tamilAIStream_session_token';
+    const USER_KEY = 'tamilAIStream_user';
+    const LOGGED_IN_KEY = 'tamilAIStream_loggedIn';
     let _currentUserId = null;
+    let _userSignature = null;
     let _syncTimer = null;
+    let _periodicInterval = null;
     let _loadedFromServer = false;
-    let _pendingChanges = {};
 
     // ─── Keys that are user-personal and MUST be scoped ───
     const USER_SCOPED_KEYS = {
@@ -40,9 +46,11 @@ window.UserDataSync = (function () {
 
     // ─── Legacy keys that other modules read from (shared → must be isolated) ───
     const LEGACY_SHARED_KEYS = [
+        'ytm_history',
         'ytm_likedSongs',
         'tamilAIStream_favorites',
         'ytm_playlists',
+        'ytm_queue',
         'tamilAI_queue',
         'ytm_settings',
         'tamilAI_preferences',
@@ -57,39 +65,126 @@ window.UserDataSync = (function () {
         'tamilAIStream_player_selection',
         'tamilAIStream_currentPlaylist',
         'player_engine_state',
+        'tamilAIStream_recent',
     ];
 
-    function _getUserId() {
-        if (_currentUserId) return _currentUserId;
+    // ─── Un-scoped keys written directly by page scripts ───
+    const LEGACY_PAGE_KEYS = [
+        'lh_playback_history',
+        'tamilai-favorites',
+        'tamilai-nowplaying',
+        'tamilai-view',
+        'tamilai-volume',
+        'tamilai-datasaver',
+        'tamilai-reduce-motion',
+        'tamilai-autoplay',
+    ];
+
+    const LEGACY_BASE_KEYS = (function () {
+        const seen = Object.create(null);
+        const list = [];
+        [
+            ...Object.values(USER_SCOPED_KEYS),
+            ...LEGACY_SHARED_KEYS,
+            ...LEGACY_PAGE_KEYS,
+        ].forEach((key) => {
+            if (!seen[key]) {
+                seen[key] = true;
+                list.push(key);
+            }
+        });
+        return list;
+    })();
+
+    function _safeId(value) {
+        return String(value).replace(/[^a-zA-Z0-9._@-]/g, '_');
+    }
+
+    function _hasSession() {
+        try {
+            return localStorage.getItem(LOGGED_IN_KEY) === 'true' && !!localStorage.getItem(USER_KEY);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /**
+     * Resolve the identity that owns local data *right now*.
+     * Accounts use their uid/email; everyone else (guests and anonymous
+     * visitors) gets the tab-scoped guest session id so no two visitors
+     * ever share a scope.
+     */
+    function _computeUserId() {
         try {
             if (typeof Auth !== 'undefined' && Auth.currentUser) {
                 const user = Auth.currentUser();
                 if (user) {
                     if (user.isGuest) {
-                        // Guest users get a unique session-scoped ID
-                        const guestSessionId = Auth.getGuestSessionId
-                            ? Auth.getGuestSessionId()
-                            : 'guest';
-                        _currentUserId = 'guest_' + String(guestSessionId).replace(/[^a-zA-Z0-9._@-]/g, '_');
-                        return _currentUserId;
+                        const guestId = (typeof Auth.getGuestSessionId === 'function') ? Auth.getGuestSessionId() : null;
+                        return guestId ? 'guest_' + _safeId(guestId) : null;
                     }
-                    _currentUserId = user.uid || user.email;
-                    return _currentUserId;
+                    return user.uid || user.email || null;
                 }
             }
-        } catch (e) {}
+        } catch (e) { /* Auth missing — fall through */ }
+        try {
+            if (typeof Auth !== 'undefined' && typeof Auth.getGuestSessionId === 'function') {
+                const guestId = Auth.getGuestSessionId();
+                if (guestId) return 'guest_' + _safeId(guestId);
+            }
+        } catch (e) { /* ignore */ }
         return null;
+    }
+
+    function _signature() {
+        let raw = null;
+        let guest = null;
+        try { raw = localStorage.getItem(USER_KEY); } catch (e) { /* ignore */ }
+        try { guest = sessionStorage.getItem('tamilAIStream_guest_session_id'); } catch (e) { /* ignore */ }
+        return (raw || '') + '|' + (guest || '');
+    }
+
+    function _getUserId() {
+        const signature = _signature();
+        if (_currentUserId !== null && signature === _userSignature) return _currentUserId;
+        _userSignature = signature;
+        _currentUserId = _computeUserId();
+        return _currentUserId;
+    }
+
+    /** Forget every cached identity / sync state. Called on login & logout. */
+    function reset() {
+        if (_syncTimer) {
+            clearTimeout(_syncTimer);
+            _syncTimer = null;
+        }
+        _stopPeriodicSync();
+        _currentUserId = null;
+        _userSignature = null;
+        _loadedFromServer = false;
     }
 
     /**
      * Get a user-scoped localStorage key.
-     * If user is logged in, appends userId suffix.
-     * If guest, uses unique guest session ID for isolation.
+     * Accounts use their uid/email; guests and anonymous visitors use the
+     * tab-scoped guest session id.
      */
     function scopedKey(baseKey) {
         const userId = _getUserId();
         if (!userId) return baseKey + '_guest_unknown';
-        return baseKey + '_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
+        return baseKey + '_' + _safeId(userId);
+    }
+
+    function _serverToken() {
+        try { return localStorage.getItem(SESSION_TOKEN_KEY); } catch (e) { return null; }
+    }
+
+    /**
+     * Only accounts that hold a server-issued session token may sync.
+     * Guests never receive one, so guest data stays on the device.
+     */
+    function _canUseServer() {
+        return !!_serverToken() && !!_getUserId();
     }
 
     /**
@@ -99,19 +194,14 @@ window.UserDataSync = (function () {
      */
     function _syncGlobalKey(baseKey) {
         const userId = _getUserId();
-        const scoped = localStorage.getItem(scopedKey(baseKey));
-        if (userId) {
-            // Logged in or guest: ensure global key shows this user's data
-            if (scoped !== null) {
+        try {
+            const scoped = localStorage.getItem(scopedKey(baseKey));
+            if (userId && scoped !== null) {
                 localStorage.setItem(baseKey, scoped);
             } else {
-                // First time — clear any stale data from previous user/guest
                 localStorage.removeItem(baseKey);
             }
-        } else {
-            // No user at all: remove stale data
-            localStorage.removeItem(baseKey);
-        }
+        } catch (e) { /* ignore */ }
     }
 
     /**
@@ -130,7 +220,7 @@ window.UserDataSync = (function () {
         }
         // Also read listening history from its own scoped key
         try {
-            const lhKey = 'lh_playback_history_' + (_getUserId() || 'guest').replace(/[^a-zA-Z0-9._@-]/g, '_');
+            const lhKey = 'lh_playback_history_' + _safeId(_getUserId() || 'guest');
             const raw = localStorage.getItem(lhKey);
             data.listeningHistory = raw ? JSON.parse(raw) : null;
         } catch (e) {
@@ -150,10 +240,8 @@ window.UserDataSync = (function () {
             }
         }
         if (data.listeningHistory !== undefined && data.listeningHistory !== null) {
-            const lhKey = 'lh_playback_history_' + (_getUserId() || 'guest').replace(/[^a-zA-Z0-9._@-]/g, '_');
-            localStorage.setItem(lhKey, JSON.stringify(data.listeningHistory));
+            localStorage.setItem('lh_playback_history_' + _safeId(_getUserId() || 'guest'), JSON.stringify(data.listeningHistory));
         }
-        // Sync global keys so legacy code reads correct data
         _syncGlobalKeys();
     }
 
@@ -161,52 +249,55 @@ window.UserDataSync = (function () {
      * Sync ALL global (un-scoped) keys to current user's scoped data.
      */
     function _syncGlobalKeys() {
-        for (const baseKey of LEGACY_SHARED_KEYS) {
+        for (const baseKey of LEGACY_BASE_KEYS) {
             _syncGlobalKey(baseKey);
         }
-        // Sync DataStore history
         if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
             DataStore.switchHistoryUser(_getUserId());
         }
     }
 
-    /**
-     * Debounced server save.
-     */
     function _scheduleSync() {
+        if (!_canUseServer()) return;
         if (_syncTimer) clearTimeout(_syncTimer);
-        _syncTimer = setTimeout(() => _flushToServer(), SYNC_DEBOUNCE_MS);
+        _syncTimer = setTimeout(() => { _flushToServer(); }, SYNC_DEBOUNCE_MS);
     }
 
     /**
      * Push all local user data to the server.
+     * Returns true only when the server acknowledged the write.
      */
     async function _flushToServer() {
         const userId = _getUserId();
-        if (!userId) return; // Don't sync guest data
+        if (!userId || !_canUseServer()) return false;
         try {
             const data = _readLocalData();
+            const payload = {};
+            for (const [field, value] of Object.entries(data)) {
+                // null means "not present locally" — never send it, otherwise a
+                // partial local state would erase stored server values.
+                if (value !== null && value !== undefined) payload[field] = value;
+            }
+            if (Object.keys(payload).length === 0) return false;
             const headers = {
                 'Content-Type': 'application/json',
                 'X-User-Id': userId,
+                'Authorization': 'Bearer ' + _serverToken(),
             };
-            // Include session token for server-side ownership verification
-            const sessionToken = localStorage.getItem(SESSION_TOKEN_KEY);
-            if (sessionToken) {
-                headers['Authorization'] = 'Bearer ' + sessionToken;
-            }
             const resp = await fetch(API_BASE + '/api/user/data', {
                 method: 'POST',
                 headers: headers,
-                body: JSON.stringify({ data }),
+                body: JSON.stringify({ data: payload }),
             });
             if (resp.ok) {
                 console.log('[UserDataSync] Saved to server for', userId);
-            } else {
-                console.warn('[UserDataSync] Server save failed:', resp.status);
+                return true;
             }
+            console.warn('[UserDataSync] Server save failed:', resp.status);
+            return false;
         } catch (e) {
             console.warn('[UserDataSync] Server save error:', e.message);
+            return false;
         }
     }
 
@@ -216,17 +307,15 @@ window.UserDataSync = (function () {
      */
     async function loadFromServer() {
         const userId = _getUserId();
-        if (!userId) {
-            console.log('[UserDataSync] No user, skipping server load');
+        if (!userId || !_canUseServer()) {
+            console.log('[UserDataSync] No verified session, skipping server load');
             return false;
         }
         try {
-            const headers = { 'X-User-Id': userId };
-            // Include session token for server-side ownership verification
-            const sessionToken = localStorage.getItem(SESSION_TOKEN_KEY);
-            if (sessionToken) {
-                headers['Authorization'] = 'Bearer ' + sessionToken;
-            }
+            const headers = {
+                'X-User-Id': userId,
+                'Authorization': 'Bearer ' + _serverToken(),
+            };
             const resp = await fetch(API_BASE + '/api/user/data', {
                 method: 'GET',
                 headers: headers,
@@ -241,13 +330,11 @@ window.UserDataSync = (function () {
                 _loadedFromServer = true;
                 console.log('[UserDataSync] Loaded from server for', userId);
                 return true;
-            } else {
-                console.log('[UserDataSync] Fresh user on server, saving local data');
-                // New user — push local data to server
-                await _flushToServer();
-                _loadedFromServer = true;
-                return false;
             }
+            console.log('[UserDataSync] Fresh user on server, saving local data');
+            await _flushToServer();
+            _loadedFromServer = true;
+            return false;
         } catch (e) {
             console.warn('[UserDataSync] Server load error:', e.message);
             return false;
@@ -256,85 +343,155 @@ window.UserDataSync = (function () {
 
     /**
      * Called after any user data change (like, favorite, history, playlist, etc.)
-     * Triggers a debounced server sync.
+     * Triggers a debounced server sync. Guests stay local-only.
      */
     function notifyChange() {
-        if (!_getUserId()) return; // Don't track guest changes
-        // Sync global keys in case another module wrote to an un-scoped key
+        if (!_getUserId()) return;
         _syncGlobalKeys();
         _scheduleSync();
     }
 
     /**
-     * Called on login. Loads server data, then syncs global keys.
+     * Called on login (accounts and guests). Guests only refresh local
+     * mirrors — they never read from or write to the server.
      */
     async function onLogin() {
-        _currentUserId = _getUserId();
-        _loadedFromServer = false;
-        if (_currentUserId) {
+        reset();
+        const userId = _getUserId();
+        _currentUserId = userId;
+        _userSignature = _signature();
+        if (!userId) return;
+        if (_canUseServer()) {
             await loadFromServer();
-            _syncGlobalKeys();
-            // Start periodic sync
             _startPeriodicSync();
         }
+        _syncGlobalKeys();
     }
 
     /**
-     * Called on logout. Saves final state, clears globals, stops sync.
+     * Called on logout / account switch. Saves final state for accounts,
+     * clears the un-scoped mirrors and stops all timers.
+     * Returns { flushed } so the caller knows whether the previous user's
+     * scoped keys are safe to delete (they are restorable from the server).
      */
     async function onLogout() {
-        // Save any pending changes first
         if (_syncTimer) {
             clearTimeout(_syncTimer);
             _syncTimer = null;
         }
-        const previousUserId = _currentUserId;
-        await _flushToServer();
-        // Stop periodic sync
+        const previousUserId = _getUserId();
+        const hadServerSession = !!_serverToken();
+        let flushed = false;
+        if (previousUserId && hadServerSession) {
+            flushed = await _flushToServer();
+        }
         _stopPeriodicSync();
-        // Clear global keys so next user doesn't see stale data
-        for (const baseKey of LEGACY_SHARED_KEYS) {
-            localStorage.removeItem(baseKey);
+        for (const baseKey of LEGACY_BASE_KEYS) {
+            try { localStorage.removeItem(baseKey); } catch (e) { /* ignore */ }
         }
-        // Clear scoped guest key (both old '_guest' and new unique session IDs)
-        for (const baseKey of Object.values(USER_SCOPED_KEYS)) {
-            localStorage.removeItem(baseKey + '_guest');
-            localStorage.removeItem(baseKey + '_guest_unknown');
-        }
-        // Also clear any guest-scoped keys with session IDs
-        try {
-            for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                if (!key) continue;
-                for (const baseKey of Object.values(USER_SCOPED_KEYS)) {
-                    if (key.startsWith(baseKey + '_guest_') && key !== baseKey + '_guest_unknown') {
-                        localStorage.removeItem(key);
-                        // Don't increment i since we removed an item
-                        i--;
-                        break;
-                    }
-                }
-            }
-        } catch (e) {}
-        // Clear in-memory caches that hold the previous user's data
-        _currentUserId = null;
-        _loadedFromServer = false;
-        // Clear DataStore cache for previous user
         try {
             if (typeof DataStore !== 'undefined' && DataStore.invalidateAll) {
                 DataStore.invalidateAll();
             }
-        } catch(e) {}
+        } catch (e) { /* ignore */ }
+        try {
+            /* Drop the pinned DataStore owner so likes/history/queue are never
+               read through the previous account's key after the switch. */
+            if (typeof DataStore !== 'undefined' && DataStore.switchHistoryUser) {
+                DataStore.switchHistoryUser(null);
+            }
+        } catch (e) { /* ignore */ }
+        reset();
+        return { flushed: flushed };
     }
 
     /**
-     * Periodic sync to catch missed changes (every 60 seconds).
+     * Delete every scoped key that belongs to `userId`.
+     * Used when switching accounts so nothing from the previous user can
+     * surface in the new session.
      */
-    let _periodicInterval = null;
+    function clearScopedDataForUser(userId) {
+        if (!userId) return;
+        const safe = _safeId(userId);
+        for (const baseKey of LEGACY_BASE_KEYS) {
+            try { localStorage.removeItem(baseKey + '_' + safe); } catch (e) { /* ignore */ }
+        }
+    }
+
+    /**
+     * Delete every guest-scoped key. Used when a brand new visitor starts so
+     * the previous visitor's playback state, likes and history never show up.
+     */
+    function clearGuestScopedData() {
+        for (const baseKey of LEGACY_BASE_KEYS) {
+            try {
+                for (let i = localStorage.length - 1; i >= 0; i--) {
+                    const key = localStorage.key(i);
+                    if (!key || key.indexOf(baseKey + '_guest') !== 0) continue;
+                    localStorage.removeItem(key);
+                }
+            } catch (e) { /* ignore */ }
+        }
+    }
+
+    /**
+     * Move an account's data from a legacy scope (old uid) to the canonical
+     * scope. Keeps existing local data alive when an id changes.
+     */
+    function rescopeUser(oldUserId, newUserId) {
+        if (!oldUserId || !newUserId || oldUserId === newUserId) return;
+        const from = _safeId(oldUserId);
+        const to = _safeId(newUserId);
+        if (from === to) return;
+        for (const baseKey of LEGACY_BASE_KEYS) {
+            try {
+                const oldValue = localStorage.getItem(baseKey + '_' + from);
+                if (oldValue !== null && localStorage.getItem(baseKey + '_' + to) === null) {
+                    localStorage.setItem(baseKey + '_' + to, oldValue);
+                }
+                localStorage.removeItem(baseKey + '_' + from);
+            } catch (e) { /* ignore */ }
+        }
+    }
+
+    /**
+     * Adopt un-scoped legacy values into the scope that owns them, or drop
+     * them entirely for a brand new visitor. Runs before any session change
+     * so the previous session is still the owner of the base keys.
+     */
+    function migrateLegacyKeys() {
+        let hasSession = false;
+        try { hasSession = localStorage.getItem(LOGGED_IN_KEY) === 'true' && !!localStorage.getItem(USER_KEY); } catch (e) { /* ignore */ }
+        let guestIdExisted = false;
+        try { guestIdExisted = !!sessionStorage.getItem('tamilAIStream_guest_session_id'); } catch (e) { /* ignore */ }
+
+        const owner = (hasSession || guestIdExisted) ? _computeUserId() : null;
+        if (!owner) {
+            // Fresh visitor: every un-scoped personal key belongs to someone
+            // we cannot identify, so it must not survive.
+            for (const baseKey of LEGACY_BASE_KEYS) {
+                try { localStorage.removeItem(baseKey); } catch (e) { /* ignore */ }
+            }
+            return;
+        }
+
+        const scope = _safeId(owner);
+        for (const baseKey of LEGACY_BASE_KEYS) {
+            try {
+                const value = localStorage.getItem(baseKey);
+                if (value === null) continue;
+                const scoped = baseKey + '_' + scope;
+                if (localStorage.getItem(scoped) === null) localStorage.setItem(scoped, value);
+                localStorage.removeItem(baseKey);
+            } catch (e) { /* ignore */ }
+        }
+    }
+
+    // ─── Periodic sync to catch missed changes (every 60 seconds). ───
     function _startPeriodicSync() {
         _stopPeriodicSync();
         _periodicInterval = setInterval(() => {
-            if (_getUserId()) _flushToServer();
+            if (_canUseServer()) _flushToServer();
         }, 60000);
     }
     function _stopPeriodicSync() {
@@ -348,11 +505,9 @@ window.UserDataSync = (function () {
     const _origSetItem = localStorage.setItem.bind(localStorage);
     localStorage.setItem = function (key, value) {
         _origSetItem(key, value);
-        // If this is a user-scoped key being written, trigger sync
         for (const baseKey of Object.values(USER_SCOPED_KEYS)) {
-            if (key === baseKey || key.startsWith(baseKey + '_')) {
+            if (key === baseKey || key.indexOf(baseKey + '_') === 0) {
                 if (_getUserId()) {
-                    // Update the scoped version too
                     const scoped = scopedKey(baseKey);
                     if (key !== scoped) {
                         _origSetItem(scoped, value);
@@ -362,10 +517,9 @@ window.UserDataSync = (function () {
                 return;
             }
         }
-        // Also intercept listening history writes
-        if (key.startsWith('lh_playback_history_')) {
+        if (key.indexOf('lh_playback_history') === 0) {
             if (_getUserId()) {
-                const scopedLh = 'lh_playback_history_' + _getUserId().replace(/[^a-zA-Z0-9._@-]/g, '_');
+                const scopedLh = 'lh_playback_history_' + _safeId(_getUserId());
                 if (key !== scopedLh) {
                     _origSetItem(scopedLh, value);
                 }
@@ -374,6 +528,10 @@ window.UserDataSync = (function () {
         }
     };
 
+    // Adopt whatever the previous version of the app left un-scoped before
+    // anything else reads it.
+    try { migrateLegacyKeys(); } catch (e) { /* ignore */ }
+
     return {
         onLogin,
         onLogout,
@@ -381,7 +539,14 @@ window.UserDataSync = (function () {
         loadFromServer,
         flushToServer: _flushToServer,
         scopedKey,
+        reset,
+        getUserId: _getUserId,
+        migrateLegacyKeys,
+        rescopeUser,
+        clearScopedDataForUser,
+        clearGuestScopedData,
         USER_SCOPED_KEYS,
+        LEGACY_BASE_KEYS,
         get isLoaded() { return _loadedFromServer; },
         get currentUserId() { return _currentUserId; },
     };

@@ -3,7 +3,22 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const icon = name => `<svg aria-hidden="true"><use href="/assets/icons.svg#${name}"></use></svg>`;
-const memory = {get(key, fallback){try{return JSON.parse(localStorage.getItem(key)) ?? fallback}catch{return fallback}},set(key,value){try{localStorage.setItem(key,JSON.stringify(value))}catch{}}};
+/* Personal site state (likes, last song + position, view, volume, prefs)
+   must never be shared between accounts or visitors, so every read and
+   write goes through the user-scoped key instead of the bare name. */
+const memory = (() => {
+  const scoped = key => {
+    try {
+      if (typeof UserDataSync !== 'undefined' && UserDataSync && UserDataSync.scopedKey) return UserDataSync.scopedKey(key);
+    } catch {}
+    return key + '_guest_unknown';
+  };
+  return {
+    key: scoped,
+    get(key, fallback){ try { return JSON.parse(localStorage.getItem(scoped(key))) ?? fallback } catch { return fallback } },
+    set(key, value){ try { localStorage.setItem(scoped(key), JSON.stringify(value)) } catch {} }
+  };
+})();
 let favorites = new Set(memory.get('tamilai-favorites',[]));
 let site = {settings:{},items:[]};
 const state = {view:'discover',category:'All',query:'',limit:18,currentId:null,playing:false,loading:false,startFailed:false,shuffle:false,repeat:false,muted:false};
@@ -88,13 +103,13 @@ function saveGateResume(){
     if(!state.currentId)return;
     let pos=audio.ended?0:Math.round(audio.currentTime||0);
     if(!(pos>0)&&resumeId===state.currentId&&resumePosition>0)pos=Math.round(resumePosition);
-    localStorage.setItem(GATE_RESUME_KEY,JSON.stringify({scope:'site',id:state.currentId,pos,page:location.pathname+location.search+location.hash,ts:Date.now()}));
+    sessionStorage.setItem(GATE_RESUME_KEY,JSON.stringify({scope:'site',id:state.currentId,pos,page:location.pathname+location.search+location.hash,ts:Date.now()}));
   }catch{}
 }
-function clearGateResume(){try{localStorage.removeItem(GATE_RESUME_KEY)}catch{}}
+function clearGateResume(){try{sessionStorage.removeItem(GATE_RESUME_KEY)}catch{}}
 function readGateResume(scope){
   try{
-    const raw=localStorage.getItem(GATE_RESUME_KEY);if(!raw)return null;
+    const raw=sessionStorage.getItem(GATE_RESUME_KEY);if(!raw)return null;
     const v=JSON.parse(raw);if(!v||!v.id)return null;
     if(scope&&v.scope!==scope)return null;
     /* A marker older than the login round trip is stale - never autoplay it. */
@@ -1014,6 +1029,19 @@ function adminToken(){
     if(s&&s.verified&&s.token&&s.expiry&&s.expiry>Date.now())return s.token;
   }catch{}
   return '';
+}
+/* Headers for /api/user/*: the worker rejects X-User-Id on its own, so the
+   declared id always travels together with the server-issued session token
+   that proves ownership of that id. */
+function userHeaders(extra){
+  const h=Object.assign({},extra||{});
+  try{
+    const u=JSON.parse(localStorage.getItem('tamilAIStream_user')||'null');
+    const id=u&&(u.uid||u.email);
+    if(id)h['X-User-Id']=id;
+  }catch{}
+  try{const t=localStorage.getItem('tamilAIStream_session_token');if(t)h['Authorization']='Bearer '+t;}catch{}
+  return h;
 }
 function applyAdminPlan(planId){
   const plan=plans.find(item=>item.id===String(planId));
@@ -2269,7 +2297,7 @@ async function paypalSubscribe(planId){
   const buttons=[...document.querySelectorAll('.plan-cta')];
   buttons.forEach(b=>b.disabled=true);
   try{
-    const r=await fetch('/api/user/paypal/checkout',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({planId}),cache:'no-store'});
+    const r=await fetch('/api/user/paypal/checkout',{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({planId}),cache:'no-store'});
     const data=await r.json().catch(()=>({}));
     if(!r.ok||!data.approvalUrl)throw new Error(data.error||'PayPal could not start checkout.');
     sessionStorage.setItem('tamilai-paypal-plan',planId);
@@ -2285,7 +2313,7 @@ async function finishPaypalReturn(){
   const id=params.get('subscription_id')||params.get('subscriptionId')||'';
   if(!id||!userCsrf)return;
   try{
-    const r=await fetch('/api/user/paypal/activate',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({subscriptionId:id}),cache:'no-store'});
+    const r=await fetch('/api/user/paypal/activate',{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({subscriptionId:id}),cache:'no-store'});
     const data=await r.json().catch(()=>({}));
     if(r.ok){
       await fetchSite();
@@ -2409,7 +2437,7 @@ async function paintSettingsPlan(){
   $('#set-cancel')?.addEventListener('click',async()=>{
     if(!confirm('Cancel your subscription? You will drop back to the free plan.'))return;
     try{
-      const r=await fetch('/api/user/cancel',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:'{}',cache:'no-store'});
+      const r=await fetch('/api/user/cancel',{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:'{}',cache:'no-store'});
       const d=await r.json().catch(()=>({}));
       if(!r.ok)throw new Error(d.error||'Could not cancel.');
       await fetchSite();paintSettingsPlan();toast('Subscription cancelled. You are on the free plan.');
@@ -2430,7 +2458,7 @@ $('#profile-form')?.addEventListener('submit',async e=>{
   if(err)err.hidden=true;
   if(btn)btn.disabled=true;
   try{
-    const r=await fetch('/api/user/profile',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({name}),cache:'no-store'});
+    const r=await fetch('/api/user/profile',{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({name}),cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(d.error||'Could not save your name.');
     await fetchSite();paintSettingsAccount();toast('Name updated.');
@@ -2446,7 +2474,7 @@ $('#password-form')?.addEventListener('submit',async e=>{
   if(next.length<8){if(err){err.textContent='Use at least 8 characters.';err.hidden=false}return}
   if(btn)btn.disabled=true;
   try{
-    const r=await fetch('/api/user/password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({current,next}),cache:'no-store'});
+    const r=await fetch('/api/user/password',{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({current,next}),cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(d.error||'Could not change your password.');
     ['#pw-current','#pw-new','#pw-repeat'].forEach(s=>{const el=$(s);if(el)el.value=''});
@@ -2507,7 +2535,7 @@ async function startCheckout(planId){
   const d=$('#checkout-dialog');
   if(d&&!d.open)d.showModal();
   try{
-    const r=await fetch('/api/user/checkout',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({planId,provider:String(site.settings?.payProvider||'upi'),upiId:String(site.settings?.upiId||''),upiName:String(site.settings?.upiName||''),gpayPaymentLink:String(site.settings?.gpayPaymentLink||'')}),cache:'no-store'});
+    const r=await fetch('/api/user/checkout',{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({planId,provider:String(site.settings?.payProvider||'upi'),upiId:String(site.settings?.upiId||''),upiName:String(site.settings?.upiName||''),gpayPaymentLink:String(site.settings?.gpayPaymentLink||'')}),cache:'no-store'});
     const data=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(data.error||'Could not start the checkout.');
     co.orderId=data.order.id;
@@ -2530,7 +2558,7 @@ $('#checkout-contact-form')?.addEventListener('submit',async e=>{
   if(!/^\d{4,8}$/.test(body.pincode)){coError('#contact-error','Enter a valid PIN / ZIP code (4–8 digits).');return}
   if(btn)btn.disabled=true;
   try{
-    const r=await fetch(`/api/user/checkout/${co.orderId}/contact`,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify(body),cache:'no-store'});
+    const r=await fetch(`/api/user/checkout/${co.orderId}/contact`,{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify(body),cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(d.error||'Check your billing details.');
     if($('#card-zip'))$('#card-zip').value=body.pincode;
@@ -2562,7 +2590,7 @@ async function sendPayment(){
   }
   if(btn)btn.disabled=true;
   try{
-    const r=await fetch(`/api/user/checkout/${co.orderId}/method`,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({method:co.method,card}),cache:'no-store'});
+    const r=await fetch(`/api/user/checkout/${co.orderId}/method`,{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({method:co.method,card}),cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(d.error||'The payment could not be started.');
     co.demoCode=d.demoCode||'';
@@ -2598,7 +2626,7 @@ $('#otp-form')?.addEventListener('submit',async e=>{
   if(otp.length!==6){coError('#otp-error','Enter the 6-digit code.');return}
   if(btn)btn.disabled=true;
   try{
-    const r=await fetch(`/api/user/checkout/${co.orderId}/verify`,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:JSON.stringify({otp}),cache:'no-store'});
+    const r=await fetch(`/api/user/checkout/${co.orderId}/verify`,{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:JSON.stringify({otp}),cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(d.error||'That code could not be verified.');
     clearInterval(co.timer);
@@ -2619,7 +2647,7 @@ $('#otp-form')?.addEventListener('submit',async e=>{
 $('#otp-resend')?.addEventListener('click',async()=>{
   coError('#otp-error','');
   try{
-    const r=await fetch(`/api/user/checkout/${co.orderId}/resend`,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':userCsrf},body:'{}',cache:'no-store'});
+    const r=await fetch(`/api/user/checkout/${co.orderId}/resend`,{method:'POST',headers:userHeaders({'Content-Type':'application/json','X-CSRF-Token':userCsrf}),body:'{}',cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(d.error||'Could not send a new code.');
     co.demoCode=d.demoCode||co.demoCode;

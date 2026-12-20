@@ -332,12 +332,14 @@ async function signInWithGoogle() {
         setBuilderRemember(document.getElementById('builderRememberMe')?.checked, email);
 
         if (typeof Auth !== 'undefined' && Auth.createSession) {
-            Auth.createSession({
+            let idToken = null;
+            try { idToken = await user.getIdToken(); } catch (e) { idToken = null; }
+            await Auth.createSession({
                 name: user.displayName || 'Admin',
                 email: email,
                 uid: user.uid,
                 photoURL: user.photoURL || ''
-            }, true, false);
+            }, true, false, idToken ? { idToken } : null);
         }
 
         showToast('Welcome ' + (user.displayName || 'Admin') + '!', 'success');

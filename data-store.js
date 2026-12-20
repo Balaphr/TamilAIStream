@@ -172,15 +172,34 @@ const DataStore = {
 
     // ─── User-scoped history ───
     _historyUserId: null,
+    /* Owner of the scoped ytm_* keys right now. Falls back to the live
+       session (account uid, or the tab-scoped guest id) so a fresh visitor
+       never reads another visitor's history through the bare 'guest' suffix. */
+    _userId() {
+        if (this._historyUserId) return this._historyUserId;
+        try {
+            if (typeof UserDataSync !== 'undefined' && UserDataSync && typeof UserDataSync.getUserId === 'function') {
+                const id = UserDataSync.getUserId();
+                if (id) return id;
+            }
+        } catch (e) { /* ignore */ }
+        try {
+            if (typeof Auth !== 'undefined' && Auth && typeof Auth.currentUser === 'function') {
+                const u = Auth.currentUser();
+                if (u && (u.uid || u.email)) return u.uid || u.email;
+            }
+        } catch (e) { /* ignore */ }
+        return 'guest';
+    },
     _getHistoryKey() {
-        const userId = this._historyUserId || 'guest';
+        const userId = this._userId();
         return 'ytm_history_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     },
     switchHistoryUser(userId) {
         // Clear the OLD user's scoped cache entries before switching.
         // This prevents the new user from seeing stale cached data from the
         // previous user when the cache key includes the userId suffix.
-        const oldUserId = this._historyUserId || 'guest';
+        const oldUserId = this._userId();
         const oldSuffix = '_' + oldUserId.replace(/[^a-zA-Z0-9._@-]/g, '_');
         const scopedKeys = [
             'ytm_history', 'ytm_likedSongs', 'ytm_playlists',
@@ -202,7 +221,7 @@ const DataStore = {
 
     // ─── User-scoped liked songs ───
     _getLikedSongsKey() {
-        const userId = this._historyUserId || 'guest';
+        const userId = this._userId();
         return 'ytm_likedSongs_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     },
     getLikedSongs() { return this.get(this._getLikedSongsKey()) || []; },
@@ -210,7 +229,7 @@ const DataStore = {
 
     // ─── User-scoped playlists ───
     _getPlaylistsKey() {
-        const userId = this._historyUserId || 'guest';
+        const userId = this._userId();
         return 'ytm_playlists_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     },
     getPlaylists() { return this.get(this._getPlaylistsKey()) || []; },
@@ -218,7 +237,7 @@ const DataStore = {
 
     // ─── User-scoped queue ───
     _getQueueKey() {
-        const userId = this._historyUserId || 'guest';
+        const userId = this._userId();
         return 'ytm_queue_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     },
     getQueue() { return this.get(this._getQueueKey()) || []; },
@@ -226,7 +245,7 @@ const DataStore = {
 
     // ─── User-scoped YT settings ───
     _getSettingsKey() {
-        const userId = this._historyUserId || 'guest';
+        const userId = this._userId();
         return 'ytm_settings_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     },
     getYTSettings() { return this.get(this._getSettingsKey()) || {}; },
@@ -234,7 +253,7 @@ const DataStore = {
 
     // ─── User-scoped favorites (DataStore) ───
     _getFavoritesKey() {
-        const userId = this._historyUserId || 'guest';
+        const userId = this._userId();
         return 'tamilAIStream_favorites_' + userId.replace(/[^a-zA-Z0-9._@-]/g, '_');
     },
     getFavorites() { return this.get(this._getFavoritesKey()) || []; },
