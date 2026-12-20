@@ -863,18 +863,14 @@
                     });
                 }
             });
-            const existingByKey = new Set();
-            // Track existing songs - we will validate file existence during import
-            const validR2Keys = new Set();
-            audioObjects.forEach((o) => {
-                if (o && o.key) validR2Keys.add(o.key);
-            });
+                        const existingByKey = new Set();
+            // Include deleted songs' keys so they are never re-imported.
+            deletedKeys.forEach(k => existingByKey.add(k));
             existing.forEach((s) => {
                 if (!s) return;
                 if (s.audioPublicId) {
                     const key = s.audioPublicId;
                     existingByKey.add(key);
-                    // Also add the key with common extensions if not present
                     ['.mp3', '.wav', '.ogg', '.oga', '.aac', '.m4a', '.flac', '.opus', '.webm'].forEach(ext => {
                         if (!key.includes(ext)) existingByKey.add(key + ext);
                     });
@@ -951,15 +947,10 @@
             }
 
             pct(65, 'Importing', 'Building song entries from R2 files…');
-            // Only add songs whose R2 key is in the valid set
             const additions = [];
             audioObjects.forEach((obj, idx) => {
                 const key = obj.key;
                 if (existingByKey.has(key)) return;
-                if (!validR2Keys.has(key)) {
-                    console.warn('[ContentSync] Skipping R2 file ' + key + ' - not in R2 listing');
-                    return;
-                }
                 const url = r2PublicUrl(key);
                 const tsMatch = /^(\d{10,})/.exec(key.split('/').pop() || '');
                 const ts = tsMatch ? parseInt(tsMatch[1], 10) : 0;
@@ -997,12 +988,6 @@
                         'Processing file ' + (idx + 1) + ' of ' + audioObjects.length + '…');
                 }
             });
-
-            // Filter existing songs - remove any that have keys not in the valid R2 set
-            const validExisting = existing.filter((s) => s && validR2Keys.has(s.r2Key || keyFromUrl(s.audioUrl || s.src || s.streamUrl || ''));
-
-            // Filter existing songs - remove any that have keys not in the valid R2 set
-            const validExisting = existing.filter((s) => s && validR2Keys.has(s.r2Key || keyFromUrl(s.audioUrl || s.src || s.streamUrl || ''));
 
             if (additions.length) {
                 pct(92, 'Saving', 'Saving ' + additions.length + ' song(s) to library…');
