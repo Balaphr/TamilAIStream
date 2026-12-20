@@ -2360,6 +2360,45 @@ async function handleOwnStorageSync(env) {
       for (const reference of itemOwnStorageReferences(item)) seenObjectIds.add(String(reference.objectId));
     }
 
+    // When Own Storage exposes an authoritative active-file listing, mirror it:
+    // drop Own Storage items whose file no longer exists there. Ledger-only scans
+    // are not authoritative for deletions, so never prune from them. R2 untouched.
+    let removedMissing = 0;
+    const removedMissingIds = new Set();
+    if (scan.source === 'api') {
+      const activeIds = new Set([...scan.files.keys()].map(String));
+      const kept = [];
+      for (const item of state.draft.items) {
+        const ownRefs = itemOwnStorageReferences(item).filter(r => r.role === 'audio');
+        if (!ownRefs.length) { kept.push(item); continue; }
+        const objectId = String(ownRefs[0].objectId || '');
+        if (!objectId) { kept.push(item); continue; }
+        if (unavailable.has(objectId) || !activeIds.has(objectId)) {
+          if (item.id) removedMissingIds.add(String(item.id));
+          if (objectId) {
+            const purged = new Set([...(trash.purgedOwnIds || []).map(String)]);
+            purged.add(objectId);
+            trash.purgedOwnIds = [...purged];
+            unavailable.add(objectId);
+          }
+          continue;
+        }
+        kept.push(item);
+      }
+      removedMissing = state.draft.items.length - kept.length;
+      state.draft.items = kept;
+      if (removedMissing > 0) {
+        state.draft = removeDeletedItemReferences(state.draft, removedMissingIds);
+        seenIds.clear(); seenObjectIds.clear(); seenUrls.clear();
+        for (const item of state.draft.items) {
+          if (item.id) seenIds.add(String(item.id));
+          if (item.streamUrl) seenUrls.add(String(item.streamUrl));
+          if (item.coverUrl) seenUrls.add(String(item.coverUrl));
+          for (const reference of itemOwnStorageReferences(item)) seenObjectIds.add(String(reference.objectId));
+        }
+      }
+    }
+
     const audio = [];
     const images = [];
     for (const file of scan.files.values()) {
@@ -2478,7 +2517,28 @@ async function handleOwnStorageSync(env) {
 
     const repaired = await repairOwnStorageNames(env, state);
 
-    if (added || repaired.items) {
+    if (removedMissingIds.size) {
+      const manifest = await loadRawContentManifest(env);
+      let manifestChanged = false;
+      for (const field of ['songs', 'stations']) {
+        if (!Array.isArray(manifest.data?.[field])) continue;
+        const beforeLen = manifest.data[field].length;
+        manifest.data[field] = manifest.data[field].filter(item => !removedMissingIds.has(String(item.id || '')));
+        if (manifest.data[field].length !== beforeLen) manifestChanged = true;
+      }
+      if (manifestChanged) {
+        manifest.data = removeDeletedItemReferences(manifest.data || {}, removedMissingIds);
+        manifest.updatedAt = new Date().toISOString();
+        manifest.builderRevision = (Number(state.draft.revision) || 0) + 1;
+        if (Number(state.publishedRevision) === Number(state.draft.revision)) state.publishedRevision = manifest.builderRevision;
+        await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
+          httpMetadata: { contentType: 'application/json', cacheControl: 'no-cache' },
+        });
+      }
+      await saveAttachedBuilderTrash(env, trash);
+    }
+
+    if (added || repaired.items || removedMissing) {
       state.draft.revision = (Number(state.draft.revision) || 0) + 1;
       await saveAttachedBuilderState(env, state);
     }
@@ -2487,6 +2547,7 @@ async function handleOwnStorageSync(env) {
       draft: state.draft,
       publishedRevision: state.publishedRevision,
       added,
+      removed: removedMissing,
       repaired: repaired.items,
       scanned: scan.files.size,
       verified: available.length,
@@ -3172,87 +3233,111 @@ async function handleAttachedBuilderTrashGet(env) {
 async function handleAttachedBuilderTrashDelete(request, env) {
   try {
     const body = await request.json();
-    const itemId = String(body.itemId || '');
-    if (!itemId) return json({ error: 'A library item ID is required.' }, 400);
+    const requested = Array.isArray(body.itemIds) ? body.itemIds : (body.itemId ? [body.itemId] : []);
+    const itemIds = [...new Set(requested.map(v => String(v || '').trim()).filter(Boolean))];
+    if (!itemIds.length) return json({ error: 'A library item ID is required.' }, 400);
+
     const [state, trash, manifest] = await Promise.all([
       readAttachedBuilderState(env),
       readAttachedBuilderTrash(env),
       loadRawContentManifest(env),
     ]);
-    if (trash.items.some(entry => String(entry.item?.id || '') === itemId)) {
-      return json({ error: 'This item is already in Trash.' }, 409);
+    const existingIds = new Set(state.draft.items.map(item => String(item.id)));
+    const missing = itemIds.filter(id => !existingIds.has(id));
+    const targets = itemIds
+      .map(id => state.draft.items.find(candidate => String(candidate.id) === id))
+      .filter(Boolean)
+      .filter(item => !trash.items.some(entry => String(entry.item?.id || '') === String(item.id)));
+    if (!targets.length) {
+      const alreadyTrashed = itemIds.filter(id => trash.items.some(entry => String(entry.item?.id || '') === id));
+      return json({ error: alreadyTrashed.length ? 'Selected item(s) are already in Trash.' : 'Library item not found.' }, 404);
     }
-    const item = state.draft.items.find(candidate => String(candidate.id) === itemId);
-    if (!item) return json({ error: 'Library item not found.' }, 404);
+
     const wasPublishedClean = Number(state.draft.revision) === Number(state.publishedRevision);
     const publishedItems = [
       ...(Array.isArray(manifest.data?.songs) ? manifest.data.songs : []),
       ...(Array.isArray(manifest.data?.stations) ? manifest.data.stations : []),
     ];
-    const wasPublished = publishedItems.some(candidate => itemMatchesManifestItem(candidate, item));
-    const storageReferences = itemStorageReferences(item);
+    const targetIdSet = new Set(targets.map(item => String(item.id)));
+
+    // Own Storage IDs still referenced by items NOT being deleted.
     const activeOwnIds = new Set();
-    const remainingDraft = { ...state.draft, items: state.draft.items.filter(candidate => String(candidate.id) !== itemId) };
+    const remainingDraft = { ...state.draft, items: state.draft.items.filter(candidate => !targetIdSet.has(String(candidate.id))) };
     collectOwnStorageObjectIds(remainingDraft, activeOwnIds);
     const remainingManifest = { ...(manifest.data || {}) };
     for (const field of ['songs', 'stations']) {
       if (Array.isArray(remainingManifest[field])) {
-        remainingManifest[field] = remainingManifest[field].filter(candidate => !itemMatchesManifestItem(candidate, item));
+        remainingManifest[field] = remainingManifest[field].filter(candidate => !targetIdSet.has(String(candidate.id || '')));
       }
     }
     collectOwnStorageObjectIds(remainingManifest, activeOwnIds);
+
+    // Move Own Storage files to provider Trash sequentially (prevents subrequest bursts / 503 on bulk deletes).
+    const movedOwnIds = new Set();
     const movedOwnFiles = [];
-    for (const file of storageReferences.filter(reference => reference.provider === 'own')) {
-      if (activeOwnIds.has(file.objectId)) continue;
-      try {
-        await callOwnStorageAction(env, `/api/files/${encodeURIComponent(file.objectId)}`, 'DELETE');
-        movedOwnFiles.push(file.objectId);
-      } catch (error) {
-        for (const objectId of movedOwnFiles.reverse()) {
-          try {
-            await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/restore`, 'POST');
-          } catch {
-            throw new Error(`${error.message} Some Own Storage files may still be in Trash; restore them from the Builder Trash section.`);
+    for (const item of targets) {
+      const refs = itemStorageReferences(item).filter(reference => reference.provider === 'own');
+      for (const file of refs) {
+        if (activeOwnIds.has(file.objectId) || movedOwnIds.has(file.objectId)) continue;
+        try {
+          await callOwnStorageAction(env, `/api/files/${encodeURIComponent(file.objectId)}`, 'DELETE');
+          movedOwnIds.add(file.objectId);
+          movedOwnFiles.push(file.objectId);
+        } catch (error) {
+          for (const objectId of [...movedOwnFiles].reverse()) {
+            try { await callOwnStorageAction(env, `/api/trash/${encodeURIComponent(objectId)}/restore`, 'POST'); } catch {}
           }
+          throw error;
         }
-        throw error;
       }
     }
-    const entry = {
-      id: `trash-${crypto.randomUUID()}`,
-      item: { ...item },
-      deletedAt: new Date().toISOString(),
-      source: 'builder',
-      wasPublished,
-      files: await Promise.all(storageReferences.map(async file => file.provider === 'own' ? ({
-        provider: 'own',
-        objectId: file.objectId,
-        role: file.role,
-        missing: false,
-        permanentlyDeleted: false,
-        inProviderTrash: !activeOwnIds.has(file.objectId),
-      }) : ({
-        provider: 'r2',
-        key: file.key,
-        role: file.role,
-        missing: !(await env.MEDIA_BUCKET.head(file.key)),
-        inProviderTrash: false,
-      }))),
-      references: itemReferenceIds(state, manifest, itemId),
-    };
-    const nextTrash = { ...trash, items: [entry, ...trash.items] };
-    state.draft.items = state.draft.items.filter(candidate => String(candidate.id) !== itemId);
-    state.draft = removeDeletedItemReferences(state.draft, new Set([itemId]));
+
+    const entries = [];
+    let removedFromLive = false;
+    for (const item of targets) {
+      const itemId = String(item.id);
+      const wasPublished = publishedItems.some(candidate => itemMatchesManifestItem(candidate, item));
+      if (wasPublished) removedFromLive = true;
+      const storageReferences = itemStorageReferences(item);
+      const files = [];
+      for (const file of storageReferences) {
+        if (file.provider === 'own') {
+          files.push({
+            provider: 'own', objectId: file.objectId, role: file.role,
+            missing: false, permanentlyDeleted: false,
+            inProviderTrash: !activeOwnIds.has(file.objectId),
+          });
+        } else {
+          files.push({
+            provider: 'r2', key: file.key, role: file.role,
+            missing: !(await env.MEDIA_BUCKET.head(file.key)), inProviderTrash: false,
+          });
+        }
+      }
+      entries.push({
+        id: `trash-${crypto.randomUUID()}`,
+        item: { ...item },
+        deletedAt: new Date().toISOString(),
+        source: 'builder',
+        wasPublished,
+        files,
+        references: itemReferenceIds(state, manifest, itemId),
+      });
+    }
+
+    const nextTrash = { ...trash, items: [...entries.reverse(), ...trash.items] };
+    state.draft.items = state.draft.items.filter(candidate => !targetIdSet.has(String(candidate.id)));
+    state.draft = removeDeletedItemReferences(state.draft, targetIdSet);
     state.draft.revision = (Number(state.draft.revision) || 0) + 1;
-    if (wasPublished && wasPublishedClean) state.publishedRevision = state.draft.revision;
-    if (wasPublished) await createAttachedBuilderSnapshot(env, manifest, 'Before moving item to Trash');
+    if (removedFromLive && wasPublishedClean) state.publishedRevision = state.draft.revision;
+    if (removedFromLive) await createAttachedBuilderSnapshot(env, manifest, 'Before moving items to Trash');
     await saveAttachedBuilderTrash(env, nextTrash);
-    if (wasPublished) {
+    if (removedFromLive) {
       for (const field of ['songs', 'stations']) {
         const items = Array.isArray(manifest.data?.[field]) ? manifest.data[field] : [];
-        manifest.data[field] = items.filter(candidate => !itemMatchesManifestItem(candidate, item));
+        manifest.data[field] = items.filter(candidate => !targetIdSet.has(String(candidate.id || '')));
       }
-      manifest.data = removeDeletedItemReferences(manifest.data || {}, new Set([itemId]));
+      manifest.data = removeDeletedItemReferences(manifest.data || {}, targetIdSet);
       manifest.updatedAt = new Date().toISOString();
       manifest.builderRevision = state.draft.revision;
       await env.MEDIA_BUCKET.put('content-manifest.json', JSON.stringify(manifest, null, 2), {
@@ -3260,7 +3345,15 @@ async function handleAttachedBuilderTrashDelete(request, env) {
       });
     }
     await saveAttachedBuilderState(env, state);
-    return json({ item: entry, draft: state.draft, publishedRevision: state.publishedRevision, removedFromLive: wasPublished });
+    return json({
+      item: entries[0] || null,
+      items: entries,
+      deletedCount: entries.length,
+      missingIds: missing,
+      draft: state.draft,
+      publishedRevision: state.publishedRevision,
+      removedFromLive,
+    });
   } catch (error) {
     return json({ error: error.message }, 500);
   }
@@ -3458,9 +3551,15 @@ async function handleAttachedBuilderTrashPurge(request, env) {
     const deleteOwnCandidates = [...targetOwnIds].filter(id => !sharedOwnIdSet.has(id));
     const existingR2Keys = await listAttachedR2Keys(env);
     const presentKeys = deleteCandidates.filter(key => existingR2Keys.has(key));
-    await Promise.all(presentKeys.map(key => env.MEDIA_BUCKET.delete(key)));
+    for (let i = 0; i < presentKeys.length; i += 25) {
+      await Promise.all(presentKeys.slice(i, i + 25).map(key => env.MEDIA_BUCKET.delete(key)));
+    }
+    // Own Storage permanent delete uses 1-2 fetch subrequests per file; cap per request to avoid 503.
+    const OWN_PURGE_LIMIT = 10;
+    const ownToDeleteNow = deleteOwnCandidates.slice(0, OWN_PURGE_LIMIT);
+    const ownDeferred = deleteOwnCandidates.slice(OWN_PURGE_LIMIT);
     let deletedOwnFiles = 0;
-    for (const objectId of deleteOwnCandidates) {
+    for (const objectId of ownToDeleteNow) {
       try {
         if (targetOwnNeedsMove.get(objectId) === true) {
           try {
@@ -3475,15 +3574,31 @@ async function handleAttachedBuilderTrashPurge(request, env) {
         if (error.status !== 404) throw error;
       }
     }
-    trash.purgedIds = [...new Set([...trash.purgedIds.map(String), ...targets.map(entry => String(entry.item?.id || '')).filter(Boolean)])];
+    const completedTargets = ownDeferred.length
+      ? targets.filter(entry => !itemOwnStorageReferences(entry.item || {}).some(f => ownDeferred.includes(String(f.objectId || ''))))
+      : targets;
+    trash.purgedIds = [...new Set([...trash.purgedIds.map(String), ...completedTargets.map(entry => String(entry.item?.id || '')).filter(Boolean)])];
     trash.purgedKeys = [...new Set([...trash.purgedKeys.map(String), ...targetKeys])];
-    trash.purgedOwnIds = [...new Set([...(trash.purgedOwnIds || []).map(String), ...targetOwnIds])];
-    trash.items = trash.items.filter(entry => !targets.includes(entry));
+    trash.purgedOwnIds = [...new Set([...(trash.purgedOwnIds || []).map(String), ...ownToDeleteNow])];
+    if (ownDeferred.length) {
+      for (const entry of targets) {
+        for (const file of entry.files || []) {
+          if (file.provider === 'own' && ownToDeleteNow.includes(String(file.objectId || ''))) {
+            file.permanentlyDeleted = true;
+            file.inProviderTrash = false;
+          }
+        }
+      }
+      trash.items = trash.items.filter(entry => !completedTargets.includes(entry));
+    } else {
+      trash.items = trash.items.filter(entry => !targets.includes(entry));
+    }
     await saveAttachedBuilderTrash(env, trash);
     return json({
-      deletedItems: targets.length,
+      deletedItems: completedTargets.length,
       deletedFiles: presentKeys.length + deletedOwnFiles,
       retainedSharedFiles: sharedKeys.length + sharedOwnIds.length,
+      remainingOwnFiles: ownDeferred.length,
     });
   } catch (error) {
     return json({ error: error.message }, 500);

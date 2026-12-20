@@ -18,6 +18,7 @@ let lib={query:'',filter:'all',page:1,size:15};
 /* Own Storage connection state for the Library's Own Storage section. Cached
    briefly so search/filter re-renders do not re-query the Worker. */
 let ownStorageStatusCache=null,ownStorageStatusAt=0,ownStorageStatusLoading=null;
+const selectedOwnIds=new Set();
 /* Builder tabs — declared before boot() runs (boot is invoked mid-file);
    referencing this const earlier would throw a TDZ ReferenceError and leave
    the studio stuck on "Opening your studio…". */
@@ -354,10 +355,19 @@ function renderOwnStorageLibrary(){
   host.innerHTML=`<div class="library-panel own-storage-panel">${head}${notice}<p class="empty-note" style="padding-bottom:15px">Connect Own Storage in <b>Settings → Storage</b>, then run <b>Own Storage Sync</b> to scan its songs into this section.</p></div>`;
   bindImages(host);return;
  }
- const rows=items.length
-  ?items.map(ownStorageRowHtml).join('')
-  :'<tr><td colspan="5"><p class="empty-note">No Own Storage songs synced yet. Run <b>Own Storage Sync</b> to scan every song the connected Own Storage API reports.</p></td></tr>';
- host.innerHTML=`<div class="library-panel own-storage-panel">${head}${notice}<div class="table-scroll"><table><thead><tr><th>OWN STORAGE SONG</th><th>MOVIE / FOLDER</th><th>SOURCE</th><th>VISIBILITY</th><th>ACTIONS</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+   const validIds = new Set(items.map(x=>String(x.id)));
+  for(const id of [...selectedOwnIds]){ if(!validIds.has(id)) selectedOwnIds.delete(id); }
+  const selectedCount = items.filter(x=>selectedOwnIds.has(String(x.id))).length;
+  const allChecked = items.length>0 && selectedCount===items.length;
+  const bulkBar = items.length ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px">
+    <label class="check-row" style="margin:0"><input type="checkbox" id="own-select-all" ${allChecked?'checked':''}><span>Select all</span></label>
+    <span class="pill muted" id="own-selected-count">${selectedCount} selected</span>
+    <button type="button" class="button button-outline danger compact" id="own-delete-selected" ${selectedCount?'':'disabled'}>Delete selected</button>
+  </div>` : '';
+  const rows=items.length
+   ?items.map(ownStorageRowHtml).join('')
+   :'<tr><td colspan="5"><p class="empty-note">No Own Storage songs synced yet. Run <b>Own Storage Sync</b> to scan every song the connected Own Storage API reports.</p></td></tr>';
+  host.innerHTML=`<div class="library-panel own-storage-panel">${head}${notice}${bulkBar}<div class="table-scroll"><table><thead><tr><th>OWN STORAGE SONG</th><th>MOVIE / FOLDER</th><th>SOURCE</th><th>VISIBILITY</th><th>ACTIONS</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
  bindImages(host);
 }
 async function updateTrashBadge(){
@@ -1055,6 +1065,32 @@ $('#logout').addEventListener('click',async()=>{if(dirty&&!confirm('You have uns
 document.addEventListener('click',async e=>{
  const tab=e.target.closest('[data-tab]');if(tab&&draft){setTab(tab.dataset.tab);return}
  const close=e.target.closest('[data-close-dialog]');if(close){document.getElementById(close.dataset.closeDialog).close();return}
+ const ownSelectAll=e.target.closest('#own-select-all');if(ownSelectAll){
+  const items=ownStorageLibraryItems();
+  if(ownSelectAll.checked) items.forEach(x=>selectedOwnIds.add(String(x.id))); else items.forEach(x=>selectedOwnIds.delete(String(x.id)));
+  renderOwnStorageLibrary();return;
+ }
+ const ownSelect=e.target.closest('[data-own-select]');if(ownSelect){
+  const id=String(ownSelect.dataset.ownSelect||''); if(ownSelect.checked) selectedOwnIds.add(id); else selectedOwnIds.delete(id);
+  renderOwnStorageLibrary();return;
+ }
+ const ownDeleteSelected=e.target.closest('#own-delete-selected');if(ownDeleteSelected){
+  const ids=ownStorageLibraryItems().filter(x=>selectedOwnIds.has(String(x.id))).map(x=>String(x.id));
+  if(!ids.length){notify('Select at least one Own Storage song to delete.');return}
+  if(!confirm(`Move ${ids.length} selected Own Storage song(s) to Trash? They will be removed from the live website and their Own Storage files will be moved to provider Trash.`))return;
+  ownDeleteSelected.disabled=true;ownDeleteSelected.textContent='Deleting...';
+  try{
+    if(dirty&&!await saveDraft(false))return;
+    const result=await api('/api/admin/trash',{method:'POST',body:{itemIds:ids}});
+    draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;
+    ids.forEach(id=>selectedOwnIds.delete(String(id)));
+    renderAll();updateTrashBadge(); if(currentTab==='trash')await renderTrash();
+    const n=result.deletedCount||ids.length;
+    notify((result.removedFromLive?`Moved ${n} item(s) to Trash and removed from the live website.`:`Moved ${n} item(s) to Trash.`)+(result.missingIds&&result.missingIds.length?` (${result.missingIds.length} already missing)`:'' ));
+  }catch(err){notify(err.message)}
+  finally{renderOwnStorageLibrary()}
+  return;
+ }
  const ownSync=e.target.closest('[data-own-storage-sync]');if(ownSync){runOwnStorageSync(ownSync);return}
  const edit=e.target.closest('[data-edit]');if(edit){editItem(edit.dataset.edit);return}
  const restore=e.target.closest('[data-trash-restore]');if(restore){try{const result=await api('/api/admin/trash/restore',{method:'POST',body:{id:restore.dataset.trashRestore}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();await renderTrash();updateTrashBadge();notify('Item restored from Trash.')}catch(err){notify(err.message)}return}
@@ -1063,7 +1099,7 @@ document.addEventListener('click',async e=>{
  const ownRestore=e.target.closest('[data-own-trash-restore]');if(ownRestore){try{await api(`/api/admin/own-storage/trash/${encodeURIComponent(ownRestore.dataset.ownTrashRestore)}/restore`,{method:'POST',body:{}});await renderTrash();updateTrashBadge();notify('Own Storage file restored.')}catch(err){notify(err.message)}return}
  const ownPurge=e.target.closest('[data-own-trash-purge]');if(ownPurge){if(confirm('Permanently delete this Own Storage file? This cannot be undone.')){try{await api(`/api/admin/own-storage/trash/${encodeURIComponent(ownPurge.dataset.ownTrashPurge)}/permanent`,{method:'DELETE'});await renderTrash();updateTrashBadge();notify('Own Storage file permanently deleted.')}catch(err){notify(err.message)}}return}
  const ownPurgeAll=e.target.closest('#own-storage-trash-empty');if(ownPurgeAll){if(confirm('Permanently delete every file in Own Storage Trash, including files linked to Builder items? Those files cannot be restored.')){try{await api('/api/admin/own-storage/trash',{method:'DELETE'});await renderTrash();updateTrashBadge();notify('Own Storage Trash permanently deleted.')}catch(err){notify(err.message)}}return}
- const del=e.target.closest('[data-delete]');if(del){const x=draft.items.find(a=>a.id===del.dataset.delete);if(x&&confirm(`Move “${x.name}” to Trash? It will disappear from the live website immediately. Uploaded files will move to their provider's Trash and remain restorable until permanently deleted.`)){if(dirty&&!await saveDraft(false))return;try{const result=await api('/api/admin/trash',{method:'POST',body:{itemId:x.id}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;renderAll();updateTrashBadge();if(currentTab==='trash')await renderTrash();notify(result.removedFromLive?'Moved to Trash and removed from the live website.':'Moved to Trash. Uploaded files are retained in provider Trash.')}catch(err){notify(err.message)}}return}
+   const del=e.target.closest('[data-delete]');if(del){const x=draft.items.find(a=>String(a.id)===String(del.dataset.delete));if(x&&confirm(`Move "${x.name}" to Trash? It will disappear from the live website immediately. Uploaded files will move to their provider's Trash and remain restorable until permanently deleted.`)){if(dirty&&!await saveDraft(false))return;try{const result=await api('/api/admin/trash',{method:'POST',body:{itemId:x.id}});draft=result.draft;publishedRevision=result.publishedRevision;dirty=false;selectedOwnIds.delete(String(x.id));renderAll();updateTrashBadge();if(currentTab==='trash')await renderTrash();notify(result.removedFromLive?'Moved to Trash and removed from the live website.':'Moved to Trash. Uploaded files are retained in provider Trash.')}catch(err){notify(err.message)}}return}
  const toggle=e.target.closest('[data-toggle]');if(toggle){const x=draft.items.find(a=>a.id===toggle.dataset.toggle);if(!x)return;if(!x.streamUrl){editItem(x.id);notify('Add a working URL before showing this item.');return}x.enabled=!x.enabled;markDirty();if(await saveDraft()){renderLibrary();renderOverview()}return}
  const page=e.target.closest('[data-page]');if(page){lib.page+=page.dataset.page==='next'?1:-1;renderLibrary();writeBuilderRoute('library')}
 });
